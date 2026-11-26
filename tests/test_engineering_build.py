@@ -709,6 +709,31 @@ def test_arch_log_missing_file_degrades(tmp_path, monkeypatch):
     assert '"entries": []' in html                 # no entries embedded
 
 
+def test_arch_log_renders_from_a_file_under_the_state_root(tmp_path, monkeypatch):
+    """Orient holds no path into the `agents` account's files: `ARCH_LOG` must resolve under `paths.STATE_ROOT`, not under
+    `~/Convivy/substrate`, the `agents`-owned checkout this used to read."""
+    state_root = tmp_path / "state-root"
+    log = state_root / "arch-log" / "decisions.md"
+    log.parent.mkdir(parents=True)
+    log.write_text("## ARCH-001: first\n\nbody one\n")
+    monkeypatch.setattr(E, "ARCH_LOG", log)
+    html = E.arch_log_html()
+    assert '"ref": "ARCH-1"' in html
+
+    assert str(state_root) in str(log)              # sanity: fixture is under the temp root
+    assert "Convivy/substrate" not in str(E.ARCH_LOG)
+    assert E.ARCH_LOG.relative_to(state_root) == Path("arch-log", "decisions.md")
+
+
+def test_arch_log_path_is_derived_from_state_root_not_hardcoded():
+    """Pin the real module-level constant (no monkeypatch): it must be built
+    from `paths.STATE_ROOT`, never the literal `~/Convivy/substrate` path
+    that lived on the `agents` account."""
+    import paths
+    assert E.ARCH_LOG == paths.STATE_ROOT / "arch-log" / "decisions.md"
+    assert "substrate" not in str(paths.STATE_ROOT)  # STATE_ROOT itself names no agents-owned dir
+
+
 # --- project ordering + reference search (ARCH-195) --------------------------
 #
 # Captured on main against the live registry (2026-10-22), before

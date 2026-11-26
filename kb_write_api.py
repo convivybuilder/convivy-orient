@@ -642,6 +642,8 @@ async def save_document(doc_id: str, request: Request):
         return _json(401, {"error": "your Access session expired, reload "
                                     "team.convivy.com and save again",
                            "detail": str(e)})
+    except kb_commit.CommitUnavailable:
+        return _json(503, {"error": "saving is unavailable on this server; nothing was changed"})
     except kb_commit.CommitFailed as e:
         _log_save_failure(request, e)
         return _json(502, {"error": "saving to the knowledge repository failed",

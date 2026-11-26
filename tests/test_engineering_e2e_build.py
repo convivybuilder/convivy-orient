@@ -46,6 +46,39 @@ def _seed(*sigs):
         library_fake.seed_signal(**sig)
 
 
+def test_product_chips_filter_tiles_and_history(db):
+    """Test results are fleet-wide with a product filter (CQ·190): a chip per
+    product, and every tile and history row carrying the value its script
+    compares against."""
+    _seed(_mk(product="alpha", stream="smoke"), _mk(product="beta", stream="smoke"))
+    html = e2e.live_html(frozenset({"alpha", "beta"}), True)
+    assert '<button class="chip" data-prod="alpha"' in html
+    assert '<button class="chip" data-prod="beta"' in html
+    assert html.count('class="tile pass" data-prod="beta"') == 1
+    assert html.count('class="hrow pass" data-prod="beta"') == 1
+    assert "Only one product" not in html
+
+
+def test_history_says_why_a_chip_can_leave_it_empty(db):
+    """Chips come from the whole scan and history shows its newest rows, so a
+    chip can match no history row. The script reveals this message then."""
+    _seed(_mk(product="alpha", stream="smoke"), _mk(product="beta", stream="smoke"))
+    html = e2e.live_html(frozenset({"alpha", "beta"}), True)
+    assert 'id="historyEmpty" hidden' in html
+    assert f"among the {e2e._HISTORY_LIMIT} most recent" in html
+    assert "getElementById('historyEmpty').hidden=shown>0" in html
+
+
+def test_chips_never_name_a_product_outside_scope(db):
+    _seed(_mk(product="alpha", stream="smoke"), _mk(product="alpha", stream="unit"),
+          _mk(product="gamma", stream="smoke"), _mk(product="beta", stream="smoke"))
+    html = e2e.live_html(frozenset({"alpha", "gamma"}), False)
+    assert 'data-prod="gamma"' in html and 'data-prod="beta"' not in html
+    # One product leaves nothing to choose between, so no control renders.
+    only = e2e.live_html(frozenset({"alpha"}), False)
+    assert 'id="chips"' not in only and 'data-prod="alpha"' in only
+
+
 def test_empty_db_renders_empty_state(db):
     html = e2e.live_html()
     assert "No CI results captured yet" in html
@@ -378,12 +411,6 @@ def test_latest_tile_is_max_by_clock_not_first_in_fetch_order(db, monkeypatch):
 # The operator's ruling on this issue: /engineering/e2e is a staging-smoke page, not a
 # fleet CI dashboard, so it stays scoped to alpha. The one thing missing was a
 # reason a reader can find at the moment of confusion.
-
-
-def test_copy_explains_why_only_alpha_is_tracked(db):
-    html = e2e.live_html()
-    assert "only end-to-end suite on the fleet" in html
-    assert "per-PR CI" in html
 
 
 def test_when_floors_an_undateable_row_so_the_tile_max_cannot_raise(db):

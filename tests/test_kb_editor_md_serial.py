@@ -84,6 +84,47 @@ def test_a_table_cell_edited_as_rendered_changes_the_stored_markdown():
         "After\n")
 
 
+def test_a_pasted_classless_span_saves_as_its_plain_text():
+    """A paste from email or Google Docs wraps styled text in a classless
+    <span style="...">. Before knowledge #1415's change was ported, saving a
+    paragraph holding one failed with `inlineToMarkdown: unrecognised span
+    class ""`. It must save as the span's plain text, with the style dropped
+    and the paragraph's soft line break kept."""
+    got = json.loads(_node("pastespan"))
+    assert "error" not in got, got.get("error")
+    assert got["round_trip_ok"], got["failures"]
+    assert got["draft"][len(got["frontmatter"]):] == "Hello world.\nSecond line\n"
+
+
+def test_an_edited_paragraph_keeps_its_soft_line_breaks():
+    """issue_01M7VHEZPFXCPAFEQXY7RT89EH: a paragraph of three lines joined by
+    soft breaks, with one word changed in the middle line, must come back
+    with every line break kept and only that word changed — not joined into
+    one line. The paragraph after it is untouched and is the control: its own
+    soft break takes the verbatim source-slice path, so it was never at risk
+    and must stay exactly as written either way."""
+    got = json.loads(_node("softbreak"))
+    assert got["round_trip_ok"], got["failures"]
+    body = got["draft"][len(got["frontmatter"]):]
+    assert body == (
+        "{{#discount}}\n"
+        "Save 30% at checkout\n"
+        "{{/discount}}\n\n"
+        "Kindly,\n"
+        "The hosts\n"
+    )
+
+
+def test_a_split_paragraph_still_saves_as_two_paragraphs():
+    """A reader's Enter mid-paragraph leaves the browser's native block split
+    in the DOM, with no help from md-serial's own code. save() must still
+    treat it as two paragraphs rather than losing or merging either half."""
+    got = json.loads(_node("splitparagraph"))
+    assert got["round_trip_ok"], got["failures"]
+    body = got["draft"][len(got["frontmatter"]):]
+    assert body == "Hello\n\nworld\n\nSecond paragraph\n"
+
+
 def test_every_corpus_document_saves_unchanged_byte_for_byte():
     """The bullet that decides whether the editor is safe to ship: a formatter
     that rewrites what it did not understand corrupts documents nobody was

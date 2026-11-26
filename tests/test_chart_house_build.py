@@ -507,6 +507,28 @@ def test_state_chip_not_yet_specified_when_nothing_is_charted_and_no_spend():
 # --- live_html: the three load-bearing behaviours ---------------------------
 
 
+def test_a_row_links_its_project_page_and_keeps_its_bead(tmp_path, monkeypatch):
+    """The base page is the way in to a project (CQ·189), and it links none
+    until the name goes to the project page. The repo comes from the home
+    directory, so a project whose slug is not its repo links the repo. A
+    project with no such repo keeps the link it had."""
+    _registry(tmp_path, monkeypatch, {
+        "renamed": {"repos": ["renamed-repo"], "home_dir": "<root>/renamed-repo"},
+        "no-home": {"repos": ["no-home-repo"]}})
+    courses = [_course("course_1", "renamed", "One", entries=[_entry("i1", "fixed")]),
+               _course("course_2", "no-home", "Two", entries=[_entry("i2", "open")])]
+    monkeypatch.setattr(library_client, "list_courses", lambda **k: courses)
+    monkeypatch.setattr(library_client, "get_course",
+                        lambda cid: next(c for c in courses if c.id == cid))
+    monkeypatch.setattr(library_client, "list_reference_documents",
+                        lambda **k: [_bead_doc("renamed"), _bead_doc("no-home")])
+    html = ch.live_html()
+    assert '<a class="name" href="/projects/renamed-repo">' in html
+    assert 'href="/reference/doc/renamed/bead/renamed">bead</a>' in html
+    assert '<a class="name" href="/reference/doc/no-home/bead/no-home">' in html
+    assert "/projects/no-home" not in html
+
+
 def test_live_html_links_a_project_with_a_bead_and_leaves_one_without_unlinked(monkeypatch):
     """Plants both cases in one render: a project with a bead doc gets an
     href; alpha, with none, renders unlinked with a stated reason. A test
@@ -530,16 +552,50 @@ def test_live_html_links_a_project_with_a_bead_and_leaves_one_without_unlinked(m
     assert "name-unlinked" in html
 
 
-def test_live_html_never_renders_unattributed_cost_as_a_dollar_amount(monkeypatch):
-    """Plants a product with no ledger rows this window and asserts the
-    output contains no `$0.00` for it — the failure mode the redesign exists
-    to prevent (issue_01M15C50ESYBPTDWV5FHZZXVH5)."""
+def test_a_project_with_no_finished_runs_reads_no_runs_never_a_dollar_amount(monkeypatch):
+    """A project no finished run names in the window reads "no runs", never
+    `$0.00`, and the page blames no upstream break for it: every finished-run
+    record names its project, so an absent row means nothing ran (CQ·204)."""
     course = _course("course_1", "convivy-deck", "Make Deck run", entries=[_entry("i1", "open")])
     monkeypatch.setattr(library_client, "list_courses", lambda **k: [course])
     monkeypatch.setattr(library_client, "get_course", lambda cid: course)
     html = ch.live_html()
     assert "$0.00" not in html
-    assert "no attributed cost" in html
+    assert "no runs" in html
+    assert f"had no finished runs in the last {ch.WINDOW_DAYS} days" in html
+    assert "broken upstream" not in html
+    assert "issue_01M15C50ESYBPTDWV5FHZZXVH5" not in html
+    assert 'id="fn-cost"' not in html, "no unattributed runs, so no unattributed note"
+
+
+def _deck_course_with_runs(monkeypatch, runs):
+    course = _course("course_1", "convivy-deck", "Make Deck run", entries=[_entry("i1", "open")])
+    monkeypatch.setattr(library_client, "list_courses", lambda **k: [course])
+    monkeypatch.setattr(library_client, "get_course", lambda cid: course)
+    monkeypatch.setattr(library_client, "list_finished_runs", lambda since, until=None: runs)
+
+
+def test_runs_naming_no_project_are_their_own_unattributed_total(monkeypatch):
+    """Runs whose `product` is empty or missing count once, as their own
+    total, and never toward any project's row."""
+    _deck_course_with_runs(monkeypatch, [
+        _finished_run("convivy-deck", 2.0),
+        _finished_run(None, 1.25), _finished_run("", 0.5)])
+    html = ch.live_html()
+    assert 'id="fn-cost"' in html
+    assert "2 finished runs" in html and "($1.75)" in html
+    assert "$2.00" in html  # Deck's own row counts only its own run
+
+
+def test_the_unattributed_total_is_shown_only_to_a_whole_fleet_viewer(monkeypatch):
+    """A run naming no project is in no viewer's scope, so its total is a
+    fleet-wide figure (E19·3): a viewer scoped to one project never sees it."""
+    _deck_course_with_runs(monkeypatch, [_finished_run(None, 1.25)])
+    monkeypatch.setattr(ch.crew_registry, "covers_every_project", lambda scope: False)
+    scoped = ch.live_html(frozenset({"convivy-deck"}))
+    assert 'id="fn-cost"' not in scoped and "$1.25" not in scoped
+    monkeypatch.setattr(ch.crew_registry, "covers_every_project", lambda scope: True)
+    assert 'id="fn-cost"' in ch.live_html(frozenset({"convivy-deck"}))
 
 
 def test_live_html_draws_one_track_cell_per_step_with_the_right_maturity_class(monkeypatch):

@@ -22,7 +22,8 @@ initiative.)
   TWO bundles into `site/`: `index.full.html` (every doc) and
   `index.contractor.html` (contractor-visible subset — legal/company/strategy/
   platform-internal docs are physically absent, not hidden in-browser).
-- **`server.py`** — identity-aware origin on `127.0.0.1:8099`. Reads the
+- **`server.py`** — identity-aware origin on `127.0.0.1:8099`, or on the Unix
+  socket named in `ORIENT_LISTEN_SOCKET` when a multi-account install sets it. Reads the
   Cloudflare Access `Cf-Access-Authenticated-User-Email` header and serves the
   bundle for that email's tier. No header → 403. With `tailnet.json`
   configured (CQ·150, E21) it also binds a second listener on the tailnet,
@@ -52,15 +53,15 @@ initiative.)
   Scope: dev-crew cost+quality. That one crew's *runtime* LLM cost
   is a separate data-local feed, not folded in.
 - **`code_health_build.py`** — the **code-health dashboard** (ARCH-111), sibling to
-  the cost one. Harvests per-repo metrics live from `gh` + the local git checkouts
-  (CI pass-rate, last CI status, open PRs + oldest age, merges/30d, reverts/30d,
-  test count via a `def test_` grep heuristic) across the 3 products + 4 internal
-  repos, and emits a self-contained `site/health.html` sliceable by repo/kind.
-  Coverage is deferred (needs running coverage per repo). Served at **`/health`**,
-  **full tier ONLY** (contractors 404). Refreshed daily at 07:45 by
-  `com.convivy.code-health` (heavier gh harvest — kept off serve.sh so restarts
-  stay fast; the server reads the file per request). `/cost-performance` ↔
-  `/health` cross-link.
+  the cost one. Harvests per-repo metrics from the Library's GitHub capture
+  (CQ·180) + the local git checkouts (CI pass-rate, last CI status, open PRs +
+  oldest age, merges/30d, reverts/30d, coverage, test count via a `def test_`
+  grep heuristic) across the 3 products + 4 internal repos, and emits a
+  self-contained `site/health.html` sliceable by repo/kind. Served at
+  **`/health`**, **full tier ONLY** (contractors 404). Refreshed daily at 07:45
+  by `com.convivy.code-health` (the heavier harvest — kept off serve.sh so
+  restarts stay fast; the server reads the file per request). `/cost-performance`
+  ↔ `/health` cross-link.
 - **`tech_debt_build.py`** — the **tech-debt dashboard** (CQ·164): each
   project's open corrections-queue items in the Library, counted by severity
   and by age band with the oldest named. Reads `library_client.list_issue_items`

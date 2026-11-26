@@ -16,8 +16,9 @@ in access_identity (WS0.3); this module consumes it.
 Each request is identified by exactly one source, chosen by which listener
 it arrived on (CQ·150, E21) — never by the request itself, and never by both:
 
-- **The loopback listener** (127.0.0.1:8099, bound always): identity comes
-  from Cloudflare Access, controlled by jwt.json["enforce"].
+- **The loopback listener** (127.0.0.1:8099, or the Unix socket the job names
+  in `ORIENT_LISTEN_SOCKET`, bound always): identity comes from Cloudflare
+  Access, controlled by jwt.json["enforce"].
   - **enforce = false (monitor):** trust the `Cf-Access-Authenticated-User-Email`
     header (the original ARCH-056 model — fine because only Access traffic
     reaches this loopback origin). If a `Cf-Access-Jwt-Assertion` is present we
@@ -57,6 +58,7 @@ import sys
 import time
 from html import escape as _html_escape, unescape as _html_unescape
 from pathlib import Path
+from urllib.parse import quote
 
 import uvicorn
 from fastapi import FastAPI, Request
@@ -82,11 +84,13 @@ import code_health_build
 import crew_registry
 import crews_build
 import dashboard_build
+import deploy_stall
 import design_system as ds
 import engineering_build
 import engineering_e2e_build
 import home_build
 import kb_build
+import kb_telemetry_mirror
 import library_client
 from logutil import clean_log_field
 import memory_api
@@ -105,6 +109,7 @@ import project_build
 import reference_doc_build
 import release_notes_build
 import roster_build
+import scorecard_mirror
 import push_api
 import tailnet_identity
 import blog_api
@@ -762,13 +767,12 @@ _WARM_MAX_BACKOFF = 1800  # 30 min; a rate-limit window is an hour
 
 async def _warm_merge_queue_cache() -> None:
     # Back off on repeated failure rather than retrying on the fixed interval.
-    # The fetch is `gh search prs` + one `gh pr list` per repo, all GraphQL, and
-    # that budget is exhaustible: on 2026-07-20 a heavy review day burned the
-    # full 5000/hour GraphQL allowance. A warmer that keeps hammering through a
-    # rate-limit window spends nothing useful, delays the reset, and prints a
-    # line every 150s. Backing off yields the budget to the interactive work
-    # that actually needs it, and the tile degrades to the cold "tap to load"
-    # it already shows.
+    # The fetch is one read of the Library's `GET /signals/pr-state` (CQ·180,
+    # replacing the `gh search prs` + per-repo `gh pr list` read this used to
+    # make, and the GraphQL rate-limit concern that came with it). A Library
+    # outage is still worth backing off from rather than hammering every
+    # 150s, and the tile degrades to the cold "tap to load" it already shows
+    # either way.
     delay = _WARM_EVERY
     while True:
         try:
@@ -784,10 +788,31 @@ async def _warm_merge_queue_cache() -> None:
         await asyncio.sleep(delay)
 
 
+# --- deploy-stall watch (CQ·196, issue_01M71XY9RXSYKP0F7V09MSADFK) ----------
+#
+# Polls Shipwright's root-run deploy step for Orient (deploy_stall.py) the
+# same way the warmer above polls the merge queue: a blocking check run via
+# asyncio.to_thread, never propagating, so a bad poll degrades to "try again
+# next cycle" rather than taking the server down.
+
+
+async def _watch_deploy_stall() -> None:
+    while True:
+        try:
+            await asyncio.to_thread(deploy_stall.poll_once)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:                                   # noqa: BLE001
+            print(f"deploy-stall watch failed ({e!r})", file=sys.stderr)
+        await asyncio.sleep(deploy_stall.POLL_EVERY_S)
+
+
 # Serving-only, and OFF unless __main__ turns it on. A lifespan hook alone is not
 # enough: `TestClient(app)` runs the lifespan too, so every TestClient test would
-# start fanning out real `gh` subprocesses — which hung this repo's suite at 34%
-# when the warmer was first written without this gate.
+# start making real Library requests (real `gh` subprocesses before CQ·180) —
+# which hung this repo's suite at 34% when the warmer was first written without
+# this gate. The deploy-stall watch (below) shares the same gate for the same
+# reason: it posts real signals through the same Library client.
 _WARM_ENV = "ORIENT_WARM_MERGE_QUEUE"
 
 @contextlib.asynccontextmanager
@@ -795,6 +820,20 @@ async def _lifespan(_app: FastAPI):
     tasks = []
     if os.environ.get(_WARM_ENV) == "1":
         tasks.append(asyncio.create_task(_warm_merge_queue_cache()))
+        # The scorecard/judge Archives mirror (CQ·181): /cost-performance
+        # reads a local mirror rather than the Library's per-row memories,
+        # and this is what keeps it synced. Same gate as the merge-queue
+        # warmer and for the same reason — `TestClient(app)` runs this
+        # lifespan too, and every test would otherwise make real Library
+        # requests on import.
+        tasks.append(asyncio.create_task(scorecard_mirror.sync_forever()))
+        # The kb-query/kb-materialization Archives mirror (CQ·184): /kb's
+        # live and individuation-coverage panels read a local mirror rather
+        # than the Library's per-row memories, and this is what keeps it
+        # synced. Same gate as the scorecard mirror above and for the same
+        # reason.
+        tasks.append(asyncio.create_task(kb_telemetry_mirror.sync_forever()))
+        tasks.append(asyncio.create_task(_watch_deploy_stall()))
     try:
         yield
     finally:
@@ -1362,8 +1401,8 @@ def handle_get(request: Request):
     # `from`/`to`/`product` off the query string, and now the viewer's scope
     # too (E19·4, issue_01M35K5JQ7Z7MHYZGWRSB5F85M). Same tier gate and no
     # static fallback as the other query-driven pages above; crews_build
-    # itself clamps the window, so this can't be made to scan an unbounded
-    # range of ~/Convivy/agent-runs.
+    # itself clamps the window, so this can't be made to ask the Library for
+    # an unbounded range of finished-run records.
     if path == "/crews/runs":
         refusal = _require_scoped_access(request, email, tier, jwt_status, scope, path, esc_label)
         if refusal is not None:
@@ -1761,10 +1800,19 @@ def handle_get(request: Request):
                            esc_label=esc_label, scope=scope)
 
     # One project, at /projects/<name> (epic issue_01M0AK8CM3ADKDTG8PM6GRCP8H,
-    # item 5) — open PRs, recently merged PRs and recent commits, all read live
-    # from the GitHub engine, same posture as /engineering/merge-queue.
-    # Full-tier only: this shells out to `gh`. No static fallback exists for a
-    # per-project page, so a render throw is a 500 rather than a stale snapshot.
+    # item 5; CQ·197 made `name` a registry UNIT slug, standalone per its own
+    # page shell) — open PRs and recently merged PRs read live from the
+    # Library's GitHub capture (CQ·180), across every one of the unit's own
+    # repos. Full-tier only: this reads the Library under Orient's own
+    # credential, same posture as /engineering/merge-queue. No static
+    # fallback exists for a per-project page, so a render throw is a 500
+    # rather than a stale snapshot.
+    #
+    # `name` naming one of the unit's own repos instead of the unit's own
+    # slug redirects to the unit's page (CQ·197) — `resolve_name` applies the
+    # same eligibility and scope checks `detail_html` runs for itself, so a
+    # repo of a private, personal or archived unit 404s directly rather than
+    # redirecting to a page that would only 404 one hop later.
     if path.startswith(_PROJECT_PREFIX):
         name = path[len(_PROJECT_PREFIX):]
         refusal = _require_scoped_access(request, email, tier, jwt_status, scope, path, esc_label)
@@ -1775,12 +1823,25 @@ def handle_get(request: Request):
             return _html(404, b"<h1>404</h1>", request)
         whole_fleet = crew_registry.covers_every_project(scope)
         try:
-            html = project_build.detail_html(name, scope, whole_fleet)
+            resolved = project_build.resolve_name(name, scope, whole_fleet)
         except Exception as exc:
             _log_render_failure(f"projects/{name}", exc)
             access_log(request, 500, email, tier, jwt_status)
             return _html(500, b"<h1>500</h1><p>project unavailable</p>", request)
-        if html is None:  # not a known project name
+        if resolved is None:  # not a visible unit, and not a visible unit's repo
+            access_log(request, 404, email, tier, jwt_status)
+            return _html(404, b"<h1>404</h1>", request)
+        kind, slug = resolved
+        if kind == "redirect":
+            access_log(request, 302, email, tier, jwt_status)
+            return _redirect(f"/projects/{quote(slug, safe='')}")
+        try:
+            html = project_build.detail_html(slug, scope, whole_fleet)
+        except Exception as exc:
+            _log_render_failure(f"projects/{slug}", exc)
+            access_log(request, 500, email, tier, jwt_status)
+            return _html(500, b"<h1>500</h1><p>project unavailable</p>", request)
+        if html is None:  # resolved but the page's own check still refused it
             access_log(request, 404, email, tier, jwt_status)
             return _html(404, b"<h1>404</h1>", request)
         access_log(request, 200, email, tier, jwt_status)
@@ -1815,16 +1876,24 @@ async def handle_post(request: Request):
 
 
 _LOOPBACK_BIND = ("127.0.0.1", 8099)
+# Names the Unix socket that replaces `_LOOPBACK_BIND`. On a multi-account install
+# another account can bind or reach a loopback port, so the job names a socket in
+# a directory only the tunnel's account can enter (knowledge#1208). uvicorn makes
+# the socket 0666, so that directory is the boundary.
+_LISTEN_SOCKET_ENV = "ORIENT_LISTEN_SOCKET"
 
 
-def _listener_binds() -> list[tuple[str, int]]:
-    """The (host, port) pairs this process listens on at startup (CQ·150,
-    E21): loopback always, exactly as before this change, plus the tailnet
-    bind when tailnet.json configures one. A pure function of
+def _listener_binds() -> list[tuple[str, int | None]]:
+    """The addresses this process listens on at startup (CQ·150, E21): the
+    Cloudflare listener first, plus the tailnet bind when tailnet.json
+    configures one. The Cloudflare listener is `(path, None)` when the job names
+    a socket, the ASGI "server" uvicorn reports for one, and `_LOOPBACK_BIND`
+    otherwise. A pure function of the environment and
     `tailnet_identity.tailnet_config()`, so a test can assert the bind set
-    without starting a server. With no tailnet listener configured this
-    returns exactly `[_LOOPBACK_BIND]` — nothing about startup changes."""
-    binds = [_LOOPBACK_BIND]
+    without starting a server. With neither configured this returns exactly
+    `[_LOOPBACK_BIND]`."""
+    socket_path = os.environ.get(_LISTEN_SOCKET_ENV)
+    binds = [(socket_path, None) if socket_path else _LOOPBACK_BIND]
     cfg = tailnet_identity.tailnet_config()
     if cfg["enabled"]:
         binds.append((cfg["bind"], cfg["port"]))
@@ -1852,7 +1921,8 @@ async def _serve() -> None:
             bind, tailnet_identity.LOOPBACK if i == 0 else tailnet_identity.TAILNET)
     servers = [
         uvicorn.Server(uvicorn.Config(
-            app, host=host, port=port, log_level="warning", server_header=False,
+            app, **({"uds": host} if port is None else {"host": host, "port": port}),
+            log_level="warning", server_header=False,
             lifespan="auto" if i == 0 else "off"))
         for i, (host, port) in enumerate(binds)
     ]

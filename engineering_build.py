@@ -35,17 +35,19 @@ from __future__ import annotations
 
 import json
 import re
-from pathlib import Path
 
 import build
 import design_system as ds
 import kb_editor
 import library_client
+from paths import STATE_ROOT
 
 MARKED_JS = build.MARKED_JS
 DOMPURIFY_JS = build.DOMPURIFY_JS  # ARCH-244: sanitize marked output before innerHTML
 OUT = build.OUT
-ARCH_LOG = Path.home() / "Convivy" / "substrate" / "decisions.md"
+# The frozen ARCH log (ARCH-441, 2026-08-03). Orient's own copy, copied in once at
+# deploy, since Orient holds no path into files another account writes.
+ARCH_LOG = STATE_ROOT / "arch-log" / "decisions.md"
 
 # Doc kinds a human browses on the team site (designer 2026-06-19). The rest
 # (meeting-notes, legal, observation, proposal, feature-request, marketing) are
@@ -295,19 +297,23 @@ _ARCH_DOCS_CACHE: dict[str, object] = {}
 
 def arch_docs() -> list[dict]:
     """The substrate ARCH log surfaced as browsable KB docs of kind `arch`
-    (ARCH-196). The canonical log stays in substrate/decisions.md (the steward
-    keeps appending there); these are parsed from it at render time, so an
-    entry is not a Library document with its own id — `human` is hardcoded
-    False below for exactly this reason, which is what keeps `editHref` in
-    `_BROWSE_JS` from offering an edit link that `/reference/doc/{id}` would
-    have nothing to serve.
+    (ARCH-196). The log is CLOSED (ARCH-441, 2026-08-03) — nobody appends to
+    it any more, so `ARCH_LOG` is a static copy under Orient's own state root,
+    not a live tail of the steward's checkout. These are parsed from it at
+    render time, so an entry is not a Library document with its own id —
+    `human` is hardcoded False below for exactly this reason, which is what
+    keeps `editHref` in `_BROWSE_JS` from offering an edit link that
+    `/reference/doc/{id}` would have nothing to serve.
 
-    The parse is cached, invalidated on the log file's (path, mtime, size), so
-    a steward's append is picked up on the next call. Search
-    (issue_01M0Y7GZED2THYETHCT8NPHHDS) made this keystroke-driven behind a
-    250ms debounce — measured at ~10-15ms uncached against the live ~1.5 MB
-    log, which is real cost to pay on every debounce tick for a file that
-    changes only when the steward appends to it."""
+    The parse is cached, invalidated on the log file's (path, mtime, size).
+    Kept despite the log being frozen: it still lets a redeployed copy of the
+    file (a correction, or the initial deploy of this change) be picked up
+    without a server restart, and
+    `test_arch_docs_cache_invalidates_when_the_log_changes` pins exactly this
+    invalidation. Search (issue_01M0Y7GZED2THYETHCT8NPHHDS) made this
+    keystroke-driven behind a 250ms debounce — measured at ~10-15ms uncached
+    against the ~1.5 MB log, which is real cost to pay on every debounce tick
+    for a file nothing appends to any more."""
     try:
         st = ARCH_LOG.stat()
     except FileNotFoundError:

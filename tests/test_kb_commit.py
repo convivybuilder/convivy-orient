@@ -15,14 +15,29 @@ Library's checkout records the member's Cloudflare Access email as its holder,
 and agentctl's lease is taken under that same string, unchanged
 (agent-platform#889 made agentctl accept it).
 `test_commit_document_hands_agentctl_the_recorded_holder_unchanged` and its
-`read_document` twin below pin that."""
+`read_document` twin below pin that.
+
+**The service path (`ORIENT_KB_DOCUMENT_SOCKET`, CQ·195) is tested against a
+real `AF_UNIX` listener**, not a mock of `http.client` — `_document_service`
+near the bottom of this file starts one in a thread, speaking HTTP/1.0, so
+`_UnixHTTPConnection`'s transport is exercised for real rather than assumed."""
 from __future__ import annotations
 
+import base64
+import hashlib
+import http.server
 import json
+import socketserver
 import stat
 import subprocess
+import tempfile
+import threading
+import urllib.parse
+from contextlib import contextmanager
 
 import pytest
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec
 
 import kb_commit
 
@@ -914,3 +929,424 @@ def test_read_document_says_origin_was_unreadable_when_checkout_reports_exists_f
     with pytest.raises(kb_commit.CommitFailed) as exc:
         kb_commit.read_document(DOC, holder=ACTOR)
     assert "origin/main" in str(exc.value)
+
+
+# --- the service path (ORIENT_KB_DOCUMENT_SOCKET, CQ·195) --------------------
+#
+# Every test below runs against a real `AF_UNIX` listener (`_document_service`),
+# never a mock of `http.client` — the point is to exercise `_UnixHTTPConnection`
+# and `_service_request` against a real socket, HTTP/1.0, one request per
+# connection, exactly as the contract describes the real service.
+
+SERVICE_SOURCE_REF = "projects/proj/kind/doc-1.md"
+
+
+class _RawBody(bytes):
+    """Marks a response body that must reach the wire exactly as given,
+    bypassing JSON serialization — for a body that does not decode."""
+
+
+class _DocumentServiceStub:
+    """Records every request; answers each from `on_get`/`on_post`, which
+    return `(status, body)` — `body` a JSON-serializable object, or a
+    `_RawBody` — or `None` to close the connection with no response at all
+    (a reset or a dropped connection, both transport failures)."""
+
+    def __init__(self, on_get=None, on_post=None):
+        self.get_requests: list[str] = []
+        self.post_requests: list[dict] = []
+        self._on_get = on_get
+        self._on_post = on_post
+
+    def handle_get(self, path):
+        self.get_requests.append(path)
+        if self._on_get is None:
+            pytest.fail(f"no GET handler configured for {path}")
+        return self._on_get(path)
+
+    def handle_post(self, payload):
+        self.post_requests.append(payload)
+        if self._on_post is None:
+            pytest.fail(f"no POST handler configured for {payload}")
+        return self._on_post(payload)
+
+
+class _DocumentServiceHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.0"  # one request per connection, per the contract
+
+    def log_message(self, *a):
+        pass  # silence per-request access logging in test output
+
+    def do_GET(self):
+        self._respond(self.server.stub.handle_get(self.path))
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", 0))
+        raw = self.rfile.read(length)
+        payload = json.loads(raw.decode("utf-8"))
+        self._respond(self.server.stub.handle_post(payload))
+
+    def _respond(self, outcome):
+        if outcome is None:
+            return  # drop: write nothing, let the connection close
+        status, body = outcome
+        raw = body if isinstance(body, _RawBody) else json.dumps(body).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+
+class _UnixHTTPServer(socketserver.UnixStreamServer):
+    allow_reuse_address = True
+
+
+@contextmanager
+def _document_service(on_get=None, on_post=None):
+    """A real, threaded `AF_UNIX` HTTP/1.0 listener standing in for the
+    Bosun's `kb-document-api`. Yields `(socket_path, stub)`."""
+    stub = _DocumentServiceStub(on_get, on_post)
+    # A short path: macOS limits a Unix socket path to 103 bytes (test_server.py).
+    sock_dir = tempfile.mkdtemp(prefix="kbdoc-", dir="/tmp")
+    sock_path = f"{sock_dir}/kb-documents.sock"
+    server = _UnixHTTPServer(sock_path, _DocumentServiceHandler)
+    server.stub = stub
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield sock_path, stub
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def _ok_get(*, content="old body\n", content_sha=OPEN_SHA, source_ref=SERVICE_SOURCE_REF):
+    return 200, {"ok": True, "result": {"id": DOC, "source_ref": source_ref,
+                                        "content": content, "content_sha": content_sha}}
+
+
+def _ok_post(*, content_sha, changed=True, lease_released=True):
+    return 200, {"ok": True, "result": {"id": DOC, "content_sha": content_sha,
+                                        "changed": changed, "lease_released": lease_released}}
+
+
+def _refusal(kind, message):
+    return 200, {"ok": False, "error": {"kind": kind, "message": message}}
+
+
+@pytest.fixture
+def signing_key(tmp_path, monkeypatch):
+    """A real P-256 keypair, with the private half written where
+    `_service_commit_document` reads it, and the public half kept for the
+    test to verify a signature against independently."""
+    from cryptography.hazmat.primitives import serialization
+    key = ec.generate_private_key(ec.SECP256R1())
+    pem = key.private_bytes(encoding=serialization.Encoding.PEM,
+                            format=serialization.PrivateFormat.PKCS8,
+                            encryption_algorithm=serialization.NoEncryption())
+    monkeypatch.setattr(kb_commit.paths, "CONFIG_ROOT", tmp_path)
+    (tmp_path / kb_commit._STATEMENT_KEY_NAME).write_bytes(pem)
+    return key
+
+
+def _envelope(*, person, source_ref, base_sha, content_sha, signed_at) -> bytes:
+    """Rebuilt independently of `kb_commit._sign_statement`, from the
+    contract's own description, not by calling the function under test."""
+    return (
+        "convivy-orient-statement/1\n"
+        f"person:{person}\n"
+        f"document:{source_ref}\n"
+        f"base-sha:{base_sha}\n"
+        f"content-sha256:{content_sha}\n"
+        f"signed-at:{signed_at}\n"
+    ).encode("utf-8")
+
+
+@pytest.mark.parametrize("body,expect_sent", [
+    ("new text", "new text\n"),            # no final newline — hashed with one
+    ("new text\n", "new text\n"),          # already ends in one — unchanged
+])
+def test_service_commit_signs_the_exact_envelope_and_lowercases_the_person(
+        monkeypatch, signing_key, body, expect_sent):
+    captured = {}
+
+    def on_post(payload):
+        captured["payload"] = payload
+        return _ok_post(content_sha="c" * 64)
+
+    with _document_service(on_get=lambda path: _ok_get(content_sha=OPEN_SHA),
+                           on_post=on_post) as (sock, stub):
+        monkeypatch.setenv("ORIENT_KB_DOCUMENT_SOCKET", sock)
+        result = kb_commit.commit_document(
+            DOC, body=body, actor="Member@Example.com", holder=ACTOR,
+            base_sha=OPEN_SHA, assertion=ASSERTION)
+
+    assert result is None
+    payload = captured["payload"]
+    assert payload["content"] == expect_sent
+    assert payload["id"] == DOC
+    assert payload["base_sha"] == OPEN_SHA
+    assert payload["holder"] == ACTOR
+    assert payload["message"] == "Edited in the Orient KB editor by Member@Example.com."
+
+    statement = json.loads(payload["person_statement"])
+    assert statement["proof"] == "orient-statement"
+    assert statement["person"] == "member@example.com"  # lowercased
+
+    sent_sha = hashlib.sha256(expect_sent.encode("utf-8")).hexdigest()
+    envelope = _envelope(person=statement["person"], source_ref=SERVICE_SOURCE_REF,
+                        base_sha=OPEN_SHA, content_sha=sent_sha,
+                        signed_at=statement["signed_at"])
+    signature = base64.b64decode(statement["signature"])
+    signing_key.public_key().verify(signature, envelope, ec.ECDSA(hashes.SHA256()))
+
+
+def test_service_commit_never_sends_the_assertion(monkeypatch, signing_key):
+    def on_post(payload):
+        return _ok_post(content_sha="c" * 64)
+
+    with _document_service(on_get=lambda path: _ok_get(content_sha=OPEN_SHA),
+                           on_post=on_post) as (sock, stub):
+        monkeypatch.setenv("ORIENT_KB_DOCUMENT_SOCKET", sock)
+        kb_commit.commit_document(DOC, body="x", actor=ACTOR, holder=ACTOR,
+                                  base_sha=OPEN_SHA, assertion=ASSERTION)
+
+    assert ASSERTION not in stub.get_requests[0]
+    assert ASSERTION not in json.dumps(stub.post_requests[0])
+
+
+def test_service_commit_with_no_key_file_raises_commit_unavailable_before_any_call(
+        monkeypatch, tmp_path):
+    monkeypatch.setattr(kb_commit.paths, "CONFIG_ROOT", tmp_path)  # no key written
+    with _document_service() as (sock, stub):
+        monkeypatch.setenv("ORIENT_KB_DOCUMENT_SOCKET", sock)
+        with pytest.raises(kb_commit.CommitUnavailable):
+            kb_commit.commit_document(DOC, body="x", actor=ACTOR, holder=ACTOR,
+                                      base_sha=OPEN_SHA, assertion=ASSERTION)
+    assert stub.get_requests == []
+    assert stub.post_requests == []
+
+
+def test_service_commit_rejects_a_control_character_in_source_ref_before_posting(
+        monkeypatch, signing_key):
+    def on_post(payload):
+        pytest.fail("must never POST once the envelope is refused")
+
+    with _document_service(
+            on_get=lambda path: _ok_get(content_sha=OPEN_SHA,
+                                        source_ref="projects/proj/kind/doc\n-1.md"),
+            on_post=on_post) as (sock, stub):
+        monkeypatch.setenv("ORIENT_KB_DOCUMENT_SOCKET", sock)
+        with pytest.raises(kb_commit.CommitRejected):
+            kb_commit.commit_document(DOC, body="x", actor=ACTOR, holder=ACTOR,
+                                      base_sha=OPEN_SHA, assertion=ASSERTION)
+    assert stub.post_requests == []
+
+
+@pytest.mark.parametrize("kind,exc_type", [
+    ("stale", kb_commit.CommitStale),
+    ("leased", kb_commit.CommitLeaseConflict),
+    ("policy_refused", kb_commit.CommitRejected),
+    ("invalid", kb_commit.CommitRejected),
+    ("admission_refused", kb_commit.CommitRejected),
+    ("unauthenticated", kb_commit.CommitAuthExpired),
+    ("failed", kb_commit.CommitFailed),
+    ("unavailable", kb_commit.CommitFailed),
+    ("a-kind-the-service-invents-later", kb_commit.CommitFailed),  # tolerated, unnamed
+])
+def test_service_write_refusal_kind_maps_to_its_own_exception(
+        monkeypatch, signing_key, kind, exc_type):
+    def on_post(payload):
+        return _refusal(kind, f"refused: {kind}")
+
+    with _document_service(on_get=lambda path: _ok_get(content_sha=OPEN_SHA),
+                           on_post=on_post) as (sock, stub):
+        monkeypatch.setenv("ORIENT_KB_DOCUMENT_SOCKET", sock)
+        with pytest.raises(exc_type) as exc:
+            kb_commit.commit_document(DOC, body="x", actor=ACTOR, holder=ACTOR,
+                                      base_sha=OPEN_SHA, assertion=ASSERTION)
+    assert f"refused: {kind}" in str(exc.value)
+    assert len(stub.post_requests) == 1
+
+
+def test_service_write_with_changed_and_lease_released_both_false_is_a_success(
+        monkeypatch, signing_key):
+    def on_post(payload):
+        return _ok_post(content_sha=OPEN_SHA, changed=False, lease_released=False)
+
+    with _document_service(on_get=lambda path: _ok_get(content_sha=OPEN_SHA),
+                           on_post=on_post) as (sock, stub):
+        monkeypatch.setenv("ORIENT_KB_DOCUMENT_SOCKET", sock)
+        result = kb_commit.commit_document(DOC, body="x", actor=ACTOR, holder=ACTOR,
+                                           base_sha=OPEN_SHA, assertion=ASSERTION)
+    assert result is None
+    assert len(stub.post_requests) == 1
+
+
+# --- an unknown write outcome: landed / moved / unmoved / the re-read itself fails ---
+
+
+@pytest.mark.parametrize("failure_mode", ["transport-failure", "push_race"])
+@pytest.mark.parametrize("resolved_sha_of,expect", [
+    (lambda sent_sha, base_sha: sent_sha, "success"),   # it landed
+    (lambda sent_sha, base_sha: "f" * 64, "stale"),     # something else landed meanwhile
+    (lambda sent_sha, base_sha: base_sha, "failed"),    # nothing landed
+], ids=["landed", "moved", "unmoved"])
+def test_an_unknown_write_outcome_is_resolved_by_rereading_never_retrying_the_post(
+        monkeypatch, signing_key, failure_mode, resolved_sha_of, expect):
+    sent_sha_holder = {}
+    get_calls = {"n": 0}
+
+    def on_post(payload):
+        sent_sha_holder["sha"] = hashlib.sha256(payload["content"].encode("utf-8")).hexdigest()
+        if failure_mode == "transport-failure":
+            return None  # dropped connection
+        return _refusal("push_race", "origin/main advanced mid-push")
+
+    def on_get(path):
+        get_calls["n"] += 1
+        if get_calls["n"] == 1:
+            return _ok_get(content_sha=OPEN_SHA)  # the initial read, for source_ref
+        resolved = resolved_sha_of(sent_sha_holder["sha"], OPEN_SHA)
+        return _ok_get(content_sha=resolved)
+
+    with _document_service(on_get=on_get, on_post=on_post) as (sock, stub):
+        monkeypatch.setenv("ORIENT_KB_DOCUMENT_SOCKET", sock)
+        if expect == "success":
+            result = kb_commit.commit_document(DOC, body="x", actor=ACTOR,
+                                               holder=ACTOR, base_sha=OPEN_SHA,
+                                               assertion=ASSERTION)
+            assert result is None
+        elif expect == "stale":
+            with pytest.raises(kb_commit.CommitStale):
+                kb_commit.commit_document(DOC, body="x", actor=ACTOR, holder=ACTOR,
+                                          base_sha=OPEN_SHA, assertion=ASSERTION)
+        else:
+            with pytest.raises(kb_commit.CommitFailed):
+                kb_commit.commit_document(DOC, body="x", actor=ACTOR, holder=ACTOR,
+                                          base_sha=OPEN_SHA, assertion=ASSERTION)
+
+    assert len(stub.post_requests) == 1, "the POST must never be retried"
+    assert get_calls["n"] == 2, "exactly one initial read and one resolving re-read"
+
+
+@pytest.mark.parametrize("failure_mode", ["transport-failure", "push_race"])
+def test_an_unknown_write_outcome_whose_reread_also_fails_raises_commit_failed(
+        monkeypatch, signing_key, failure_mode):
+    get_calls = {"n": 0}
+
+    def on_post(payload):
+        if failure_mode == "transport-failure":
+            return None
+        return _refusal("push_race", "origin/main advanced mid-push")
+
+    def on_get(path):
+        get_calls["n"] += 1
+        if get_calls["n"] == 1:
+            return _ok_get(content_sha=OPEN_SHA)
+        return None  # the re-read's own connection drops too
+
+    with _document_service(on_get=on_get, on_post=on_post) as (sock, stub):
+        monkeypatch.setenv("ORIENT_KB_DOCUMENT_SOCKET", sock)
+        with pytest.raises(kb_commit.CommitFailed):
+            kb_commit.commit_document(DOC, body="x", actor=ACTOR, holder=ACTOR,
+                                      base_sha=OPEN_SHA, assertion=ASSERTION)
+
+    assert len(stub.post_requests) == 1, "the POST must never be retried"
+
+
+# --- read_document's own service path ----------------------------------------
+
+
+def test_service_read_returns_the_document_and_takes_no_lease(monkeypatch):
+    def on_get(path):
+        assert path == "/documents?id=" + urllib.parse.quote(DOC, safe="")
+        return _ok_get(content="file body\n", content_sha="d" * 64)
+
+    with _document_service(on_get=on_get) as (sock, stub):
+        monkeypatch.setenv("ORIENT_KB_DOCUMENT_SOCKET", sock)
+        stored = kb_commit.read_document(DOC, holder=ACTOR)
+
+    assert stored.content == "file body\n"
+    assert stored.content_sha == "d" * 64
+    assert len(stub.get_requests) == 1  # one GET; no lease taken, so nothing to release
+
+
+def test_service_read_leased_refusal_raises_commit_lease_conflict(monkeypatch):
+    with _document_service(
+            on_get=lambda path: _refusal("leased", "leased by someone-else")) as (sock, stub):
+        monkeypatch.setenv("ORIENT_KB_DOCUMENT_SOCKET", sock)
+        with pytest.raises(kb_commit.CommitLeaseConflict) as exc:
+            kb_commit.read_document(DOC, holder=ACTOR)
+    assert "leased by someone-else" in str(exc.value)
+
+
+@pytest.mark.parametrize("kind", ["not_found", "unavailable", "something-unnamed"])
+def test_service_read_any_other_refusal_raises_commit_failed(monkeypatch, kind):
+    with _document_service(
+            on_get=lambda path: _refusal(kind, f"refused: {kind}")) as (sock, stub):
+        monkeypatch.setenv("ORIENT_KB_DOCUMENT_SOCKET", sock)
+        with pytest.raises(kb_commit.CommitFailed) as exc:
+            kb_commit.read_document(DOC, holder=ACTOR)
+    assert f"refused: {kind}" in str(exc.value)
+
+
+def test_service_read_transport_failure_raises_commit_failed(monkeypatch):
+    with _document_service(on_get=lambda path: None) as (sock, stub):  # dropped connection
+        monkeypatch.setenv("ORIENT_KB_DOCUMENT_SOCKET", sock)
+        with pytest.raises(kb_commit.CommitFailed):
+            kb_commit.read_document(DOC, holder=ACTOR)
+
+
+def test_service_read_undecodable_body_is_a_transport_failure(monkeypatch):
+    with _document_service(
+            on_get=lambda path: (200, _RawBody(b"\xff\xfe not valid utf-8 json"))
+    ) as (sock, stub):
+        monkeypatch.setenv("ORIENT_KB_DOCUMENT_SOCKET", sock)
+        with pytest.raises(kb_commit.CommitFailed):
+            kb_commit.read_document(DOC, holder=ACTOR)
+
+
+# --- the switch itself: unset and empty both mean "run the agentctl path" ----
+
+
+@pytest.mark.parametrize("env_value", [None, ""])
+def test_commit_with_no_socket_named_runs_agentctl_and_the_stub_sees_nothing(
+        monkeypatch, env_value):
+    if env_value is None:
+        monkeypatch.delenv("ORIENT_KB_DOCUMENT_SOCKET", raising=False)
+    else:
+        monkeypatch.setenv("ORIENT_KB_DOCUMENT_SOCKET", env_value)
+    calls, written = [], {}
+    monkeypatch.setattr(kb_commit.subprocess, "run", _dispatch(
+        _checkout_ok,
+        lambda cmd: subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
+        calls, written))
+
+    with _document_service() as (sock, stub):
+        kb_commit.commit_document(DOC, body="x", actor=ACTOR, holder=ACTOR,
+                                  base_sha=OPEN_SHA, assertion=ASSERTION)
+
+    assert len(calls) == 3  # checkout, apply, release — the agentctl path, unchanged
+    assert stub.get_requests == []
+    assert stub.post_requests == []
+
+
+@pytest.mark.parametrize("env_value", [None, ""])
+def test_read_with_no_socket_named_runs_agentctl_and_the_stub_sees_nothing(
+        monkeypatch, env_value):
+    if env_value is None:
+        monkeypatch.delenv("ORIENT_KB_DOCUMENT_SOCKET", raising=False)
+    else:
+        monkeypatch.setenv("ORIENT_KB_DOCUMENT_SOCKET", env_value)
+    calls = []
+    monkeypatch.setattr(kb_commit.subprocess, "run",
+                        _read_dispatch(_stored_checkout, calls))
+
+    with _document_service() as (sock, stub):
+        stored = kb_commit.read_document(DOC, holder=ACTOR)
+
+    assert stored.content == _STORED_FILE
+    assert stub.get_requests == []
+    assert stub.post_requests == []

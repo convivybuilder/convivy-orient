@@ -57,6 +57,13 @@ _CORRECTIONS_QUEUES: set[str] = set()
 # Library person (E19·1, issue_01M35K54QHJYYPXWS28YWEHJP3): the empty set,
 # never "every project". `seed_person_scope` populates it per email.
 _PERSON_SCOPE: dict[str, frozenset[str]] = {}
+# Empty by default: no project has a resolved activation profile until a
+# test seeds one (roster_build.py, issue_01M6SFV8QTSXH4PCED1EKGSAFF). Keyed
+# by (project, variant), matching how `GET /profiles` rows are addressed.
+_PROFILES: dict[tuple[str, str], dict] = {}
+# Empty by default: a (project, variant) with no profile seeded answers None,
+# the same "no such profile" `get_resolved_profile` documents for a live 404.
+_RESOLVED_PROFILES: dict[tuple[str, str], list[dict]] = {}
 
 # The claim TTL the removed control_db.CLAIM_TTL carried — a claim older than
 # this reads as expired, matching the real Library's own computation of the
@@ -410,6 +417,22 @@ def fake_list_signals(*, source=None, kind=None, stream=None, product=None, orde
     return [_signal_record(r) for r in rows]
 
 
+def fake_iter_signals(*, kind=None, product=None, human_reserved=False):
+    """Stands in for `library_client.iter_signals`. The real route pages
+    lazily so a caller can stop partway; this fake's store is small enough
+    that there is nothing to page, so it just yields every matching row,
+    newest first, in one pass — a caller that `return`s on its first match
+    still never reads a later row, which is the property under test."""
+    rows = _visible_signals(human_reserved=human_reserved)
+    if kind:
+        rows = [r for r in rows if r["kind"] in kind]
+    if product:
+        rows = [r for r in rows if r["product"] == product]
+    rows.sort(key=_SIGNAL_ORDER_KEYS[None], reverse=True)
+    for r in rows:
+        yield _signal_record(r)
+
+
 def fake_get_signal(signal_id: str):
     row = _SIGNALS.get(signal_id)
     if row is None or not _may_see(row):
@@ -479,7 +502,7 @@ _UNSET = object()
 def seed_reference_doc(*, id, title, source_ref=None, kind="reference",
                        project="proj", status="current", topics=None,
                        audience=_UNSET, last_reviewed=None, updated_at=None,
-                       body=None, blurb=None, body_len=None) -> str:
+                       body=None, blurb=None, body_len=None, model=None) -> str:
     """Register one reference-document row, in the shape
     `fake_list_reference_documents`/`fake_get_reference_document` serve.
 
@@ -508,7 +531,8 @@ def seed_reference_doc(*, id, title, source_ref=None, kind="reference",
         # with its own text — the fixture shape that would let a display test
         # pass against a document the Library could never serve.
         blurb=blurb if blurb is not None else _blurb_of(body or ""),
-        body_len=body_len if body_len is not None else len(body or ""))
+        body_len=body_len if body_len is not None else len(body or ""),
+        model=model)
     return id
 
 
@@ -563,7 +587,8 @@ def _reference_doc_record(row: dict) -> library_client.ReferenceDocument:
         project=row["project"], title=row["title"], status=row["status"],
         topics=row["topics"], audience=row["audience"],
         last_reviewed=row["last_reviewed"], updated_at=row["updated_at"],
-        body=row["body"], blurb=row.get("blurb"), body_len=row.get("body_len"))
+        body=row["body"], blurb=row.get("blurb"), body_len=row.get("body_len"),
+        model=row.get("model"))
 
 
 _DEFAULT_STATUSES = ("current", "draft")
@@ -671,6 +696,38 @@ def fake_list_review_records(repo_identity: str, pr: int):
     return [library_client.ReviewRecord(**r) for r in rows]
 
 
+def seed_profile(*, project: str, variant: str, created_by="agent-platform",
+                 created_at=None, updated_by="agent-platform",
+                 updated_at=None) -> None:
+    """Register one `GET /profiles` row, in the shape `fake_list_profiles`
+    serves — that `project`/`variant` activation profile exists, with no
+    `include` detail (that lives in `seed_resolved_profile` below)."""
+    _PROFILES[(project, variant)] = dict(
+        project=project, variant=variant, created_by=created_by,
+        created_at=created_at, updated_by=updated_by, updated_at=updated_at)
+
+
+def fake_list_profiles() -> list["library_client.ProfileRow"]:
+    return [library_client.ProfileRow(**row) for row in _PROFILES.values()]
+
+
+def seed_resolved_profile(*, project: str, variant: str, entries: list[dict]) -> None:
+    """Register the resolved document set `GET /profiles/{project}/{variant}`
+    answers for one project/lane — `roster_build._lane_agent_ids`'s source,
+    replacing the removed `_parse_profile`'s YAML fixture. Each entry is a
+    bare dict a test builds directly (e.g. `{"kind": "agent", "id":
+    "agent-platform/agents/coder"}`), matching how little of a resolved
+    entry this fake's own caller actually reads — confirmed live,
+    2026-11-06, as a `/reference/documents`-shaped row minus `blurb` (see
+    `library_client.get_resolved_profile`'s docstring)."""
+    _RESOLVED_PROFILES[(project, variant)] = list(entries)
+
+
+def fake_get_resolved_profile(project: str, variant: str) -> list[dict] | None:
+    entries = _RESOLVED_PROFILES.get((project, variant))
+    return None if entries is None else list(entries)
+
+
 def seed_person_scope(email: str, products) -> None:
     """Register the project slugs `email` resolves to through
     `library_client.person_scope` — the fake's stand-in for the Library's
@@ -699,6 +756,8 @@ def patch(monkeypatch) -> None:
     _RELATED_ITEMS.clear()
     _CORRECTIONS_QUEUES.clear()
     _PERSON_SCOPE.clear()
+    _PROFILES.clear()
+    _RESOLVED_PROFILES.clear()
     FAKE_CAPABILITIES.clear()
     FAKE_CAPABILITIES.add("signal.read")
     monkeypatch.setattr(library_client, "list_issue_items", fake_list_issue_items)
@@ -707,6 +766,7 @@ def patch(monkeypatch) -> None:
     monkeypatch.setattr(library_client, "list_related_item_ids", fake_list_related_item_ids)
     monkeypatch.setattr(library_client, "corrections_queue_ids", fake_corrections_queue_ids)
     monkeypatch.setattr(library_client, "list_signals", fake_list_signals)
+    monkeypatch.setattr(library_client, "iter_signals", fake_iter_signals)
     monkeypatch.setattr(library_client, "get_signal", fake_get_signal)
     monkeypatch.setattr(library_client, "get_signal_blob", fake_get_signal_blob)
     monkeypatch.setattr(library_client, "signal_facets", fake_signal_facets)
@@ -723,3 +783,5 @@ def patch(monkeypatch) -> None:
     monkeypatch.setattr(library_client, "get_course", fake_get_course)
     monkeypatch.setattr(library_client, "list_review_records", fake_list_review_records)
     monkeypatch.setattr(library_client, "person_scope", fake_person_scope)
+    monkeypatch.setattr(library_client, "list_profiles", fake_list_profiles)
+    monkeypatch.setattr(library_client, "get_resolved_profile", fake_get_resolved_profile)

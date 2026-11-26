@@ -2,8 +2,9 @@
 """Code-health dashboard generator for convivy-orient (ARCH-110 follow-up).
 
 A sibling to dashboard_build.py (cost+quality). Where that one reads JSONL
-ledgers, this harvests per-repo engineering-health metrics live from `gh` + the
-local git checkouts, then emits a self-contained `site/health.html` sliceable by
+ledgers, this harvests per-repo engineering-health metrics from the Library's
+GitHub capture (CQ·180, replacing a direct `gh` harvest) plus the local git
+checkouts, then emits a self-contained `site/health.html` sliceable by
 repo / kind / metric, client-side.
 
 Metrics per repo (v1, all cheap + uniform across every repo — no per-repo deps):
@@ -11,8 +12,19 @@ Metrics per repo (v1, all cheap + uniform across every repo — no per-repo deps
   - PRs: open count, oldest-open age, merged in the last 30d (throughput)
   - reverts in the last 30d (a revert ~ a regression that shipped)
   - test count (a `def test_` grep heuristic — approximate, dependency-free)
-Coverage is deliberately deferred (it needs running coverage in each repo with
-its deps — the "CI emits a health artifact" follow-up).
+  - coverage: the Library's main-only coverage figure (CQ·636); `None` with no
+    special casing when the repo has none, same as before this harvest moved
+    off a direct artifact read
+
+`harvest()` itself is impure and runs only from the scheduled build
+(`com.convivy.code-health`, daily at 07:45 — see the module-level comment
+above `HISTORY`) or `bin/code_health_build.py` run by hand;
+`live_html()` never re-harvests (ARCH-182), it only re-reads the newest
+recorded harvest. That read is a Library memory (`_latest_record()`), and no
+page reads the local `HISTORY` file, since Orient's server holds no path into
+files another account writes. The scheduled job keeps `HISTORY` because each
+run merges into it. agent-platform's `bin/metric-alerts` reads the same memory
+(the Bosun's CQ·656), so the job no longer writes `health.json`.
 
 Served full-tier only (same gate as /dashboard) — see server.py's /health route.
 """
@@ -22,27 +34,23 @@ import json
 import re
 import subprocess
 import sys
-import tempfile
 from datetime import datetime, timedelta, timezone
 from html import escape
 from pathlib import Path
 
 import alert_policy_store
 import crew_registry
+import deploy_stall
 import design_system as ds
+import library_client
 import orient_time
 from paths import STATE_ROOT
 
 OUT = STATE_ROOT / "site"
 CONVIVY = Path.home() / "Convivy"
-# Persisted snapshot of the harvested rows, in the shared agent-runs data dir
-# (alongside the scorecard ledgers) so the metric-alerts evaluator reads it
-# without re-running the gh harvest.
-SNAPSHOT = CONVIVY / "agent-runs" / "scorecard" / "health.json"
-# Append-only daily history so the dashboard can trend each metric over time
-# (the snapshot above is point-in-time and gets overwritten every build, so it
-# can't carry a trend on its own). One slim record per repo per day; re-running
-# the build on the same day overwrites that day's rows (last run wins).
+# Daily history, read only by the scheduled build, which merges each run into it.
+# One slim record per repo per day; re-running the build on the same day
+# overwrites that day's rows (last run wins).
 HISTORY = CONVIVY / "agent-runs" / "scorecard" / "health-history.jsonl"
 
 # Metrics carried into the daily history (the trendable subset of a harvest row).
@@ -103,6 +111,12 @@ _SKIP_DIRS = {".venv", "venv", "node_modules", "__pycache__", ".git", ".ruff_cac
 
 
 def _parse_iso(s):
+    """An ISO-8601 string, or an already-parsed `datetime` (CQ·180:
+    `library_client`'s own naive-UTC convention, since `harvest()` now passes
+    `PrStateRow.created_at`/`.merged_at` straight through rather than
+    re-stringifying them), to a tz-aware `datetime`. `None` on anything else."""
+    if isinstance(s, datetime):
+        return s if s.tzinfo is not None else s.replace(tzinfo=timezone.utc)
     try:
         return datetime.fromisoformat((s or "").replace("Z", "+00:00"))
     except (ValueError, AttributeError):
@@ -110,7 +124,10 @@ def _parse_iso(s):
 
 
 def ci_health(runs: list[dict]) -> dict:
-    """{pass_rate, last, last_date} from `gh run list` records. pass-rate counts
+    """{pass_rate, last, last_date} from records shaped like `gh run list
+    --json conclusion,status,createdAt,event` (CQ·180: `harvest` now adapts
+    the Library's `CiWorkflowRun` into this exact shape at the read, via
+    `_ci_run_dict`, rather than this function changing). pass-rate counts
     only decisive runs (success vs failure) — cancelled/skipped/superseded runs
     are excluded from the denominator so a cancelled run doesn't read as a failure.
     `last` is the most recent decisive conclusion."""
@@ -125,7 +142,11 @@ def ci_health(runs: list[dict]) -> dict:
 
 
 def pr_metrics(open_prs: list[dict], merged_prs: list[dict], now: datetime) -> dict:
-    """{open, oldest_open_days, merged_recent} from gh pr lists."""
+    """{open, oldest_open_days, merged_recent} from pr lists shaped like `gh
+    pr list --json number,createdAt`/`number,mergedAt` (CQ·180: `harvest`
+    now builds `open_prs` from the Library's `PrStateRow.created_at` and
+    leaves `merged_prs` empty, overwriting `merged_recent` afterward from a
+    separate counts read — see `harvest`'s own comment)."""
     ages = [(now - d).days for d in (_parse_iso(p.get("createdAt")) for p in open_prs) if d]
     cutoff = now - timedelta(days=WINDOW_DAYS)
     merged_recent = sum(1 for p in merged_prs
@@ -133,35 +154,6 @@ def pr_metrics(open_prs: list[dict], merged_prs: list[dict], now: datetime) -> d
     return {"open": len(open_prs),
             "oldest_open_days": max(ages) if ages else None,
             "merged_recent": merged_recent}
-
-
-def parse_coverage_pct(text: str) -> float | None:
-    """Coverage fraction (0..1) from a coverage artifact's JSON. Accepts two
-    shapes so the artifact contract stays tool-agnostic:
-      - coverage.py native: {"totals": {"percent_covered": 87.3, ...}}
-      - simple contract:     {"pct": 87.3}   (for non-pytest stacks later)
-    The number is a 0..100 percentage; returned as a 0..1 fraction to match the
-    dashboard's fmtPct (which multiplies by 100). None on any malformation."""
-    try:
-        d = json.loads(text)
-    except (json.JSONDecodeError, TypeError):
-        return None
-    if not isinstance(d, dict):
-        return None
-    totals = d.get("totals")
-    if isinstance(totals, dict) and "percent_covered" in totals:
-        pct = totals["percent_covered"]
-    elif "pct" in d:
-        pct = d["pct"]
-    else:
-        return None
-    try:
-        pct = float(pct)
-    except (TypeError, ValueError):
-        return None
-    if pct < 0 or pct > 100:
-        return None
-    return round(pct / 100.0, 4)
 
 
 # --- threshold status (reused by alerts_build.py's /alerts evaluator) -------
@@ -249,17 +241,7 @@ def count_tests(repo_path: Path) -> int | None:
     return total
 
 
-# --- impure: gh + git --------------------------------------------------------
-
-
-def _gh_json(args: list[str]):
-    try:
-        cp = subprocess.run(["gh", *args], capture_output=True, text=True, check=False)
-        if cp.returncode != 0 or not cp.stdout.strip():
-            return None
-        return json.loads(cp.stdout)
-    except (OSError, json.JSONDecodeError):
-        return None
+# --- impure: the Library's GitHub capture + the local git checkout ----------
 
 
 def count_reverts(subjects: list[str]) -> int:
@@ -291,70 +273,62 @@ def reverts_recent(repo_path: Path) -> int | None:
         return None
 
 
-def coverage_pct(repo_full: str) -> float | None:
-    """Latest CI coverage fraction (0..1) for a repo, read from the newest
-    non-expired `coverage` artifact its CI uploaded. None when no artifact exists
-    (the repo hasn't opted in / non-Python) or on ANY failure — coverage is
-    additive, so a slow or missing fetch must never break the harvest."""
-    resp = _gh_json(["api", f"repos/{repo_full}/actions/artifacts?per_page=100"])
-    arts = resp.get("artifacts", []) if isinstance(resp, dict) else []
-    cands = [a for a in arts if a.get("name") == "coverage" and not a.get("expired")]
-    cands.sort(key=lambda a: a.get("created_at") or "", reverse=True)
-    if not cands:
-        return None
-    run_id = (cands[0].get("workflow_run") or {}).get("id")
-    if not run_id:
-        return None
-    try:
-        with tempfile.TemporaryDirectory() as td:
-            cp = subprocess.run(
-                ["gh", "run", "download", str(run_id), "-R", repo_full,
-                 "-n", "coverage", "-D", td],
-                capture_output=True, text=True, check=False)
-            if cp.returncode != 0:
-                return None
-            tdp = Path(td)
-            named = tdp / "coverage.json"
-            if named.exists():
-                return parse_coverage_pct(named.read_text())
-            for p in tdp.glob("*.json"):   # fall back to any json in the artifact
-                v = parse_coverage_pct(p.read_text())
-                if v is not None:
-                    return v
-    except OSError:
-        return None
-    return None
+def _ci_run_dict(run: library_client.CiWorkflowRun) -> dict:
+    """A `CiWorkflowRun` adapted to the field names `ci_health` already reads
+    (CQ·180: `ci_health` itself is unchanged — pure, tested against the old
+    `gh run list --json conclusion,status,createdAt,event` shape — so the
+    read adapts to it rather than the other way round). `createdAt` is
+    re-stringified: `ci_health` slices its tail `[:10]` for `last_date`,
+    which a bare `datetime` does not support."""
+    return {"conclusion": run.conclusion, "status": run.status, "event": run.event,
+            "createdAt": run.created_at.isoformat() if run.created_at else ""}
 
 
 def harvest(now: datetime) -> list[dict]:
+    """Impure: reads the Library's GitHub capture per repo plus each repo's
+    local checkout (CQ·180, replacing a direct `gh`/artifact-download
+    harvest). Scheduled, never called on a request path — see the module
+    docstring."""
+    # One read each for every repo rather than one per repo (CQ·180): neither
+    # route takes a `repo` filter widely enough to ask per-repo for nothing
+    # back, so this reads once and looks each repo's figure up by its
+    # owner-prefixed name.
+    merged_counts = {c.repo: c.count for c in library_client.list_pr_merged_counts(window_days=WINDOW_DAYS)}
+    coverage_by_repo = {c.repo: c for c in library_client.list_coverage()}
     rows = []
     for repo, kind in _registry_repos():
         full = f"convivy/{repo}"
-        # by workflow, NOT --branch main: the products run CI on PR branches
-        # (pull_request), so a main-only filter would show them as having no CI.
-        # This all-branch rate is the dashboard's `ci_pass_rate` column.
-        runs = _gh_json(["run", "list", "--repo", full, "--workflow", "ci.yml", "-L",
-                         str(CI_WINDOW), "--json", "conclusion,status,createdAt,event"]) or []
+        # No `--workflow ci.yml` filter to carry forward: the Library's
+        # capture already tracks exactly one workflow per repo (the
+        # registry's own `ci_tracked` entry, `platform/contracts/library-
+        # protocol` §6.8), so every run this route serves for `full` already
+        # is that repo's tracked CI workflow. By workflow run, not branch:
+        # the products run CI on PR branches (pull_request), so a main-only
+        # filter would show them as having no CI. This all-branch rate is
+        # the dashboard's `ci_pass_rate` column.
+        runs = [_ci_run_dict(r) for r in
+               library_client.list_ci_workflow_runs(repo=[full], count=CI_WINDOW)]
         # A SECOND, main-only harvest (ARCH-179): the all-branch rate sinks on a
         # busy night of agent PRs that fail→fix→merge (each pre-merge red is CI
         # working, caught before merge — not a health regression). The
         # code-health ALERTS gate on this main-only view instead, so they fire
-        # only when *merged* code is unhealthy. A dedicated `--branch main` call
-        # (not a filter on the all-branch sample) gets a full CI_WINDOW of main
-        # runs, since main runs are sparse relative to PR runs.
-        main_runs = _gh_json(["run", "list", "--repo", full, "--workflow", "ci.yml",
-                              "--branch", "main", "-L", str(CI_WINDOW), "--json",
-                              "conclusion,status,createdAt,event"]) or []
-        open_prs = _gh_json(["pr", "list", "--repo", full, "--state", "open", "-L", "100",
-                             "--json", "number,createdAt"]) or []
-        # -L 300: busy products merge >100/window; a smaller cap would floor the
-        # throughput number misleadingly.
-        merged_prs = _gh_json(["pr", "list", "--repo", full, "--state", "merged", "-L", "300",
-                               "--json", "number,mergedAt"]) or []
+        # only when *merged* code is unhealthy. A dedicated `branch=["main"]`
+        # read (not a filter on the all-branch sample) gets a full CI_WINDOW of
+        # main runs, since main runs are sparse relative to PR runs.
+        main_runs = [_ci_run_dict(r) for r in
+                    library_client.list_ci_workflow_runs(repo=[full], branch=["main"], count=CI_WINDOW)]
+        # closed_within_days=0 keeps only rows still OPEN — `pr_metrics`'
+        # `open`/`oldest_open_days` want exactly that set; `merged_recent`
+        # comes from the separate counts route above instead of a merged-PR
+        # row list, since that route already answers it fleet-wide in one
+        # request.
+        open_rows = library_client.list_pr_state(repo=[full], closed_within_days=0)
+        prm = pr_metrics([{"createdAt": r.created_at} for r in open_rows], [], now)
+        prm["merged_recent"] = merged_counts.get(full, 0)
         ci = ci_health(runs)
         ci_main = ci_health(main_runs)
-        prm = pr_metrics(open_prs, merged_prs, now)
         path = CONVIVY / repo
+        cov = coverage_by_repo.get(full)
         rows.append({
             "repo": repo, "kind": kind,
             "ci_pass_rate": ci["pass_rate"], "ci_last": ci["last"], "ci_last_date": ci["last_date"],
@@ -365,18 +339,31 @@ def harvest(now: datetime) -> list[dict]:
             "merged_recent": prm["merged_recent"],
             "reverts_recent": reverts_recent(path),
             "test_count": count_tests(path),
-            "coverage": coverage_pct(full),  # from the repo's CI coverage artifact (None until opted in)
+            # The Library's `percent` is 0..100 (CQ·636); this column stores a
+            # 0..1 fraction, matching every other repo's row and `fmtPct`'s
+            # own ×100 render — the same division `parse_coverage_pct` used
+            # to do for the artifact it read directly.
+            "coverage": (cov.percent / 100.0) if cov and cov.percent is not None else None,
         })
     return rows
 
 
-def load_history(path: Path = HISTORY) -> list[dict]:
-    """The accumulated daily history (one slim record per repo per day). [] if
-    none yet — the first build seeds it."""
-    if not path.exists():
+# The Archives record each scheduled run writes. The newest memory of this kind
+# is current. agent-platform's `bin/metric-alerts` reads this kind too, so
+# the kind and the blob's shape are a contract with it: the blob is
+# {"snapshot": {"asof", "repos"}, "history": [...]}.
+MEMORY_SOURCE = "code-health"
+MEMORY_KIND = "code-health-report"
+MEMORY_PRODUCT = "convivy-orient"
+
+
+def _read_history_file() -> list[dict]:
+    """The scheduled build's own history file, which it merges each run into.
+    Never reached from a page. [] if none yet."""
+    if not HISTORY.exists():
         return []
     rows = []
-    for line in path.read_text().splitlines():
+    for line in HISTORY.read_text().splitlines():
         line = line.strip()
         if line:
             try:
@@ -386,18 +373,28 @@ def load_history(path: Path = HISTORY) -> list[dict]:
     return rows
 
 
-def load_snapshot(path: Path = SNAPSHOT) -> tuple[str, list[dict]]:
+def _latest_record() -> tuple[str, list[dict], list[dict]]:
+    """The newest code-health memory's (asof, repos, history) — one Library
+    read (a listing plus its blob), never a file. ("", [], []) before the
+    first scheduled run has recorded one."""
+    sigs = library_client.list_signals(kind=[MEMORY_KIND], product=MEMORY_PRODUCT, cap=1)
+    if not sigs:
+        return "", [], []
+    blob = library_client.get_signal_blob(sigs[0].id)
+    if not blob:
+        return "", [], []
+    data = json.loads(blob)
+    snapshot = data.get("snapshot", {})
+    return snapshot.get("asof", ""), snapshot.get("repos", []), data.get("history", [])
+
+
+def load_snapshot() -> tuple[str, list[dict]]:
     """The last harvested per-repo rows + their harvest timestamp, from the
-    persisted snapshot. ("", []) if none yet — the scheduled build seeds it. Live
-    render reads this instead of re-harvesting: harvest() runs gh/git per repo,
-    far too heavy for a per-request render (ARCH-182)."""
-    if not path.exists():
-        return "", []
-    try:
-        snap = json.loads(path.read_text())
-        return snap.get("asof", ""), snap.get("repos", [])
-    except (json.JSONDecodeError, OSError):
-        return "", []
+    newest recorded memory. ("", []) before the first scheduled run. Live
+    render reads this instead of re-harvesting: harvest() reads the Library and
+    local git per repo, far too heavy for a per-request render (ARCH-182)."""
+    asof, rows, _ = _latest_record()
+    return asof, rows
 
 
 # com.convivy.code-health.plist runs this repo's own harvest daily at 07:45
@@ -436,12 +433,13 @@ def live_html(scope: frozenset[str]) -> str:
     Fetches the live CI threshold fresh on every call (no cache) so a write
     made from this same page's own form reaches both the table's coloring and
     the write form's displayed values on the very next request."""
-    asof, rows = load_snapshot()
+    asof, rows, all_history = _latest_record()
     repos = crew_registry.repos_in_scope(scope)
     rows = [r for r in rows if r.get("repo") in repos]
-    history = [h for h in load_history() if h.get("repo") in repos]
+    history = [h for h in all_history if h.get("repo") in repos]
     thresholds = alert_policy_store.get("code_health.ci_pass_rate")
-    return render(rows, history, fresh=freshness(asof), thresholds=thresholds)
+    return render(rows, history, fresh=freshness(asof), thresholds=thresholds,
+                 deploy_fresh=deploy_stall.freshness())
 
 
 _PAGE_CSS = r"""
@@ -536,6 +534,10 @@ const HISTORY = __HISTORY__;   // slim per-repo per-day records — the trend so
 const state = { kind:new Set(), view:"table" };
 document.getElementById("covLegend").hidden = !ROWS.some(r=>r.coverage==null);
 
+// ROWS and HISTORY come from a Library memory that any holder of the agent
+// credential can write, so every value from them is escaped before it reaches
+// innerHTML. A number field can hold a string too.
+function esc(v){ return String(v).replace(/[&<>"']/g, c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c]); }
 function pass(f){ return !state.kind.size || state.kind.has(f.kind); }
 function fmtPct(p){ return p==null? "—" : (p*100).toFixed(0)+"%"; }
 function clsRate(p,g,w){ if(p==null) return ""; if(p>=g) return "good"; if(p>=w) return "warn"; return "bad"; }
@@ -543,11 +545,11 @@ function clsRate(p,g,w){ if(p==null) return ""; if(p>=g) return "good"; if(p>=w)
 // tip = what the metric is + which events feed it (rendered as a hover tooltip
 // on the column header; no double quotes inside — they sit in an HTML attribute)
 const TIPS = {
-  repo:"One row per repo, harvested by the daily 07:45 build from gh and the local checkout. Dot = the most recent decisive CI conclusion (green success, red failure). Pill = product vs internal.",
-  ci_pass_rate:"Successes ÷ the last up-to-20 decisive runs of the repo's ci.yml workflow, any branch or event (gh run list). Cancelled, skipped and in-progress runs count neither way. Green ≥__CI_GOOD_PCT__%, amber ≥__CI_WARN_PCT__%.",
+  repo:"One row per repo, harvested by the daily 07:45 build from the Library's GitHub capture and the local checkout. Dot = the most recent decisive CI conclusion (green success, red failure). Pill = product vs internal.",
+  ci_pass_rate:"Successes ÷ the last up-to-20 decisive runs of the repo's tracked CI workflow, any branch or event. Cancelled, skipped and in-progress runs count neither way. Green ≥__CI_GOOD_PCT__%, amber ≥__CI_WARN_PCT__%.",
   ci_last:"Conclusion of the most recent decisive (success-or-failure) ci.yml run, with its date in the harvest.",
   test_count:"def test_ functions counted across test_*.py / *_test.py files in the local checkout — a dependency-free approximation. Worktrees, venvs and .claude copies are skipped so each test counts once.",
-  coverage:"Total line coverage from the newest coverage artifact the repo's own CI uploaded (pytest --cov, ARCH-114).",
+  coverage:"Total line coverage from the repo's latest successful main-branch CI run that uploaded a coverage artifact, as the Library serves it. Blank when main has reported none.",
   open_prs:"PRs currently open on GitHub.",
   oldest_open_days:"Age in days of the oldest open PR — a review-backlog proxy. Amber past 7 days, red past 14.",
   merged_recent:"PRs merged in the last "+__WINDOW__+" days — merge throughput.",
@@ -556,12 +558,12 @@ const TIPS = {
 const COLS = [
   {k:"repo", t:"Repo", tip:TIPS.repo, get:r=>r.repo, cell:r=>{
      const c = r.ci_last==="success"?"ok":(r.ci_last==="failure"?"err":"ink-3");
-     return `<td data-label="Repo" class="k"><span class="dot" style="background:var(--${c})"></span>${r.repo} <span class="pill">${r.kind}</span></td>`; }},
+     return `<td data-label="Repo" class="k"><span class="dot" style="background:var(--${c})"></span>${esc(r.repo)} <span class="pill">${esc(r.kind)}</span></td>`; }},
   {k:"ci_pass_rate", t:"CI pass%", tip:TIPS.ci_pass_rate, get:r=>r.ci_pass_rate, fmt:fmtPct, color:p=>clsRate(p,__CI_GOOD__,__CI_WARN__)},
   {k:"ci_last", t:"Last CI", tip:TIPS.ci_last, get:r=>r.ci_last||"—",
      fmt:v=>v, color:v=>v==="success"?"good":(v==="failure"?"bad":"muted")},
   {k:"test_count", t:"Tests", tip:TIPS.test_count, get:r=>r.test_count, fmt:v=>v==null?"—":v},
-  {k:"coverage", t:"Cov%", tip:TIPS.coverage, get:r=>r.coverage,
+  {k:"coverage", t:"Cov%", tip:TIPS.coverage, get:r=>r.coverage, fmtIsHtml:true,
      fmt:v=>v==null?'— <sup class="cov-gap" aria-hidden="true">&dagger;</sup>':fmtPct(v)},
   {k:"open_prs", t:"Open PRs", tip:TIPS.open_prs, get:r=>r.open_prs, fmt:v=>v},
   {k:"oldest_open_days", t:"Oldest PR (d)", tip:TIPS.oldest_open_days, get:r=>r.oldest_open_days,
@@ -597,7 +599,7 @@ function renderCards(rows){
     ["Reverts/"+__WINDOW__+"d",reverts,reverts?"bad":"good",TIPS.reverts_recent]
   ];
   document.getElementById("cards").innerHTML = cards.map(([l,v,c,tip])=>
-    `<article class="statcard"><div class="statcard-value num ${c}">${v}</div><div class="statcard-label">`
+    `<article class="statcard"><div class="statcard-value num ${c}">${esc(v)}</div><div class="statcard-label">`
     +(tip?`<span class="tip" data-tip="${tip}">${l}</span>`:l)+`</div></article>`).join("");
 }
 
@@ -614,7 +616,7 @@ function renderTable(){
   document.querySelector("#tbl tbody").innerHTML = rows.map(r=>"<tr>"+COLS.map(c=>{
     if(c.cell) return c.cell(r);
     let raw=c.get(r), txt=c.fmt?c.fmt(raw):raw, color=c.color?c.color(raw):"";
-    return `<td data-label="${c.t}" class="${color}">${txt}</td>`;
+    return `<td data-label="${c.t}" class="${color}">${c.fmtIsHtml?txt:esc(txt)}</td>`;
   }).join("")+"</tr>").join("");
 }
 
@@ -667,12 +669,12 @@ function renderTrends(){
       const series = dates.map(d=> lut[repo][d]? lut[repo][d][m.k] : null);
       return `<td>${spark(series,m.pct)}</td>`;
     }).join("");
-    return `<tr><td class="k">${repo}</td>${cells}</tr>`;
+    return `<tr><td class="k">${esc(repo)}</td>${cells}</tr>`;
   }).join("");
   wrap.innerHTML =
     `<div class="muted" style="font-size:12px;margin-bottom:12px">Each line = the metric over the last ${dates.length} `
-    + `tracked days (${dates[0]} → ${dates[dates.length-1]}); dot = latest; green/red = up/down vs first day. `
-    + `Cov% fills in once per-repo coverage is wired.</div>`
+    + `tracked days (${esc(dates[0])} → ${esc(dates[dates.length-1])}); dot = latest; green/red = up/down vs first day. `
+    + `Cov% is blank for a repo whose main branch has reported no coverage.</div>`
     + `<div class="data-table-wrap"><table class="data-table trend"><thead>${head}</thead><tbody>${body}</tbody></table></div>`;
 }
 
@@ -687,7 +689,7 @@ function draw(){
 
 const kinds=[...new Set(ROWS.map(r=>r.kind))].sort();
 document.getElementById("kinds").innerHTML =
-  kinds.map(k=>`<button type="button" class="chip" data-k="${k}" aria-pressed="false">${k}</button>`).join("");
+  kinds.map(k=>`<button type="button" class="chip" data-k="${esc(k)}" aria-pressed="false">${esc(k)}</button>`).join("");
 document.getElementById("kinds").onclick=e=>{const c=e.target.closest(".chip"); if(!c)return;
   const k=c.dataset.k; state.kind.has(k)?state.kind.delete(k):state.kind.add(k);
   c.setAttribute('aria-pressed', state.kind.has(k)?'true':'false');
@@ -735,12 +737,18 @@ _ds.onUrlState(function(s){ applyUrlState(s); draw(); });
 
 
 def render(rows: list[dict], history: list[dict], fresh: ds.Freshness | None = None,
-          thresholds: dict | None = None) -> str:
+          thresholds: dict | None = None, deploy_fresh: ds.Freshness | None = None) -> str:
     """`thresholds` defaults to `alert_policy_store.DEFAULTS` — pure, like
     `ci_status` — so a test calling this with no fourth argument (as every
     existing caller does) renders against the shipped default rather than
     touching control_db. `live_html()` is the one caller that fetches the
-    live value and threads it through."""
+    live value and threads it through.
+
+    `deploy_fresh` is `deploy_stall.freshness()`'s verdict on Orient's own
+    deploy (CQ·196) — a second, independent stalled banner alongside the
+    harvest one below, since the two feeds can go stale on their own
+    schedules. `None` (every existing caller) renders no deploy banner at
+    all, same as `fresh=None` renders no harvest banner."""
     fresh = fresh or ds.Freshness(text=orient_time.now_label(), stalled=False)
     t = thresholds or alert_policy_store.DEFAULTS["code_health.ci_pass_rate"]
     total_tests = sum(r["test_count"] or 0 for r in rows)
@@ -767,6 +775,8 @@ def render(rows: list[dict], history: list[dict], fresh: ds.Freshness | None = N
             .replace("__CI_GOOD_PCT__", str(round(t["good_min"] * 100)))
             .replace("__CI_WARN_PCT__", str(round(t["warn_min"] * 100))))
     banner = ds.stalled_banner_html("Code-health harvest", fresh)
+    if deploy_fresh is not None:
+        banner += ds.stalled_banner_html("Orient's deploy", deploy_fresh)
     return ds.page_shell(
         title="code health",
         nav_html=ds.nav_component("/health", "full"),
@@ -778,15 +788,13 @@ def render(rows: list[dict], history: list[dict], fresh: ds.Freshness | None = N
 def build() -> None:
     OUT.mkdir(parents=True, exist_ok=True)
     now = datetime.now(timezone.utc)
+    asof = now.strftime("%Y-%m-%dT%H:%M:%SZ")
     rows = harvest(now)
     # History is keyed on the LOCAL calendar day (matching the page's local `asof`
     # and the 07:45-local daily cadence — one record per repo per local day), not
     # UTC, so an evening rebuild and the next-morning scheduled run don't collide.
     local_day = datetime.now().astimezone().date().isoformat()
-    history = merge_history(load_history(), rows, local_day)
-    SNAPSHOT.parent.mkdir(parents=True, exist_ok=True)
-    SNAPSHOT.write_text(json.dumps(
-        {"asof": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "repos": rows}, indent=2))
+    history = merge_history(_read_history_file(), rows, local_day)
     HISTORY.parent.mkdir(parents=True, exist_ok=True)
     HISTORY.write_text("\n".join(json.dumps(h, separators=(",", ":")) for h in history) + "\n")
     # The static fallback is served (ARCH-182) to ANY viewer whose live render
@@ -799,8 +807,17 @@ def build() -> None:
                      body=ds.empty_state("Live view unavailable — reload in a moment."),
                      extra_css=_PAGE_CSS),
         encoding="utf-8")
-    print(f"Wrote site/health.html (static fallback, empty) + {SNAPSHOT} ({len(rows)} repos) + "
-          f"{HISTORY.name} ({len(history)} records / {len({h['date'] for h in history})} days).")
+    # No except: a failed write fails this job visibly, as a failed Library read
+    # in harvest() does, and pages have nothing newer to read until it succeeds.
+    library_client.create_signal(
+        source=MEMORY_SOURCE, kind=MEMORY_KIND, actor="code-health-build",
+        product=MEMORY_PRODUCT, privacy_class="internal",
+        body=f"Code health report at {asof}: {len(rows)} repos.",
+        content=json.dumps({"snapshot": {"asof": asof, "repos": rows}, "history": history}),
+        meta={"generated_at": asof})
+    print(f"Wrote site/health.html (static fallback, empty) + "
+          f"{HISTORY.name} ({len(history)} records / {len({h['date'] for h in history})} days) + "
+          f"a {MEMORY_KIND} memory.")
 
 
 if __name__ == "__main__":

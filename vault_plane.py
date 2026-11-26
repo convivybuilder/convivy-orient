@@ -2,14 +2,15 @@
 
 **The Library holds the vaults. The cutover ran at about 04:00 on 2026-08-17**,
 moving the Chart House, the Archives and the decision plane into the Library's own
-file (Phase 3 §4). Orient's scheduled jobs, `deploy_watch` today, are HTTP clients of that surface
+file (Phase 3 §4). Orient's scheduled jobs, `deploy_stall` today, are HTTP clients of that surface
 exactly like the fleet's agents are, so they moved with the fleet. (`github_capture`
 retired on 2026-10-31, when the Keel took over GitHub capture, CQ·111. `market_digest`
 was another such client; it retired with the /market page it fed, the operator
 2026-08-26. `parked_sweep` retired on 2026-09-12 without ever having run: The operator
 ruled that a job judging and writing work items does not belong in a
 view-mostly client. `gmail_capture` retired on 2026-09-16, when the operator moved
-capture to the Signals product.)
+capture to the Signals product. `deploy_watch` retired on 2026-11-18, when the
+deploy watcher it ran as was removed, CQ·203.)
 
 **The failure this exists to prevent is silent, and it happened.** Orient's copy
 of the moved tables survives until Stage C, days after the cutover, so a job still

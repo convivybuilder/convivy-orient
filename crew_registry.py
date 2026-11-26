@@ -421,6 +421,27 @@ def repos_in_scope(scope: frozenset[str]) -> frozenset[str]:
         for repo in unit.get("repos") or ())
 
 
+def home_repo(slug: str) -> str | None:
+    """The repo a project's `home_dir` names: its last path segment, when
+    that segment is one of the project's own `repos`. `None` when the project
+    is unknown, has no placeable home, or its home is not one of its repos;
+    never a guess among several repos. Raises `RegistryUnavailable` like
+    `units()`.
+
+    The run register attributes a live session to a project by containment
+    in that project's home directory (the contract
+    `agent-platform/contracts/run-register-api-sessions`), so the session
+    sits in this repo, and `/crews` keys its rows by repo."""
+    unit = units().get(slug)
+    if not unit:
+        return None
+    raw = unit.get("home_dir")
+    if not isinstance(raw, str) or not raw.strip("/"):
+        return None
+    name = raw.rstrip("/").rsplit("/", 1)[-1]
+    return name if name in (unit.get("repos") or ()) else None
+
+
 def projects_for_crew(crew: str) -> frozenset[str]:
     """Every project slug whose `crew` field is `crew` — the reverse of
     `crews_in_scope`. A crew key is not its project's slug (`convivy-deck`'s

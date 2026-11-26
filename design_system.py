@@ -59,6 +59,7 @@ TOKENS: str = r"""
   --brand:#E85533;
   --brand-ink:#B23C1C;
   --brand-wash:#FCE9E0;
+  --on-brand:#FFFFFF;
   /* Signals */
   --ok:#1F7A4D;
   --ok-wash:#E1F3E9;
@@ -93,6 +94,7 @@ TOKENS: str = r"""
   --brand:#FF8A5E;
   --brand-ink:#FFA585;
   --brand-wash:#3A1E12;
+  --on-brand:#FFFFFF;
   --ok:#5FC98C;
   --ok-wash:#1B2E22;
   --warn:#E4B074;
@@ -798,6 +800,50 @@ COMPONENTS_CSS: str = r"""
   margin:16px 0;
 }
 
+/* ---- GlanceTile ---------------------------------------------------------
+   A page-health strip: each tile links to the section it summarizes, and
+   carries its signal as a word (in the note) as well as a colour, so the
+   state survives without colour (SC 1.4.1). */
+.glance-strip {
+  display:grid;
+  grid-template-columns:repeat(3,1fr);
+  gap:10px;
+  margin:16px 0;
+}
+@media (max-width:560px) {
+  .glance-strip { grid-template-columns:1fr; }
+}
+.glance-tile {
+  display:block;
+  background:var(--surface);
+  border:1px solid var(--line);
+  border-left:3px solid var(--ink-3);
+  border-radius:var(--radius);
+  padding:12px 16px;
+  text-decoration:none;
+  color:inherit;
+}
+.glance-tile:hover { border-color:var(--brand); }
+.glance-tile.gt-ok   { border-left-color:var(--ok); }
+.glance-tile.gt-warn { border-left-color:var(--warn); }
+.glance-tile.gt-err  { border-left-color:var(--err); }
+.glance-tile.gt-muted{ border-left-color:var(--ink-3); }
+.gt-label {
+  font-size:12px;
+  font-weight:650;
+  text-transform:uppercase;
+  letter-spacing:.04em;
+  color:var(--ink-2);
+}
+.gt-value {
+  font-size:22px;
+  font-weight:700;
+  color:var(--ink);
+  font-variant-numeric:tabular-nums;
+  margin:2px 0;
+}
+.gt-note { font-size:12px; color:var(--ink-3); }
+
 /* ---- RangeControl ------------------------------------------------------ */
 .rangecontrol { display:flex; flex-direction:column; gap:8px; }
 .segmented {
@@ -883,7 +929,7 @@ COMPONENTS_CSS: str = r"""
 .custom-range-popover .apply-btn {
   padding:6px 14px;
   background:var(--brand);
-  color:#fff;
+  color:var(--on-brand);
   border:none;
   border-radius:6px;
   font-size:13px;
@@ -1888,15 +1934,20 @@ _DEFAULT_LINKS = [
     # href, same label, same _FULL_ONLY_LINKS/_DASHBOARD_* membership — this
     # is a position change only.
     ("/overview", "Dashboards"),
+    # Projects (design-critic problem 1, the operator approved 2026-11-15) takes the
+    # rail slot Crews held. /crews and /projects list the same rows —
+    # registry unit slugs — and crews_build._row already links each crew to
+    # its project page, so Crews subordinates cleanly to Projects where it
+    # never did to Chart House: a crew is the agent side of a project.
+    # Crews leaves the rail; its base page, Past runs, Roster and Policy
+    # move into _PROJECTS_SUBNAV below. Third position puts the two
+    # state-at-a-glance primaries together — Dashboards for the fleet,
+    # Projects per project — ahead of the Course lens (Chart House) and the
+    # records (Archives, Documents).
+    ("/projects", "Projects"),
     # Chart House's own base page (issue_01M0JFSVSGZW7A4RD77YNG395B): every
     # project's open work + a cost/ledger rollup, the area's front door.
     ("/chart-house", "Chart House"),
-    # Crews (issue_01M08YM8MTNSTAEG1NV7E2GYRV): roster, active work, held
-    # leases, and cost per dispatchable crew — a different lens on data Chart
-    # House, Dashboards and Documents already hold, on purpose. New top-level
-    # entry rather than nested under Chart House: it overlaps three areas at
-    # once, so it doesn't subordinate cleanly to any one of them.
-    ("/crews", "Crews"),
     ("/archives", "Archives"),
     # Documents (nav-reshape step 2, epic issue_01M0TKX6DW2E1TXGN9QT6K61J5):
     # the merged document vault, replacing three separate document-shaped
@@ -1919,7 +1970,7 @@ _NARROW_LINKS = [
     ("/room", "Reading Room"),
     ("/writing-desk", "Writing Desk"),
 ]
-_FULL_ONLY_LINKS = {"/chart-house", "/crews", "/archives", "/reference", "/overview"}
+_FULL_ONLY_LINKS = {"/chart-house", "/projects", "/archives", "/reference", "/overview"}
 
 # The top-level nav reshape (epic issue_01M0EHQHQ7M39K811XKX1BAG98, 2026-08-19)
 # and its follow-on, the vaults-mirror reshape (epic
@@ -1954,7 +2005,12 @@ _FULL_ONLY_LINKS = {"/chart-house", "/crews", "/archives", "/reference", "/overv
 #     Release Notes joins Changelog ("what shipped" beside "what merged") once
 #     Products dissolves — it held exactly that one page.
 #   Crews (/crews) — roster, active work, held leases and cost per
-#     dispatchable crew (issue_01M08YM8MTNSTAEG1NV7E2GYRV).
+#     dispatchable crew (issue_01M08YM8MTNSTAEG1NV7E2GYRV). Superseded
+#     2026-11-15 (design-critic problem 1, the operator approved): Crews leaves the
+#     rail and becomes the lead entry of _PROJECTS_SUBNAV instead — a crew
+#     is the agent side of a project, so it subordinates cleanly to Projects
+#     the way it never did to any one of Chart House, Dashboards or
+#     Documents, the three it was listed here as overlapping.
 #   Archives (/archives, renamed from /signals 2026-09-03 —
 #     issue_01M1A678RA8CVDNNMZC6777NNA) — Signals, Notes & wrap-ups, ARCH Log,
 #     Market and Briefings: memories, not canonical knowledge (see the
@@ -1971,6 +2027,13 @@ _FULL_ONLY_LINKS = {"/chart-house", "/crews", "/archives", "/reference", "/overv
 #     Velocity, Security, Alerts). The other seven keep their routes and
 #     full-tier gating, reached through the grouped Overview index (§4 of the
 #     nav-reshape spec, not yet built) rather than the subnav.
+#   Projects (/projects) — added 2026-11-15 (design-critic problem 1, the
+#     operator approved), taking the rail slot Crews held: the project index plus
+#     every /projects/<unit> page, with Crews, Past runs, Roster and Policy
+#     as its subnav. It had lived as the last entry of _CHART_HOUSE_SUBNAV
+#     below (CQ·160) since the index's own area had nowhere else to land;
+#     it moves out of Chart House's subnav to lead its own now that it has
+#     one.
 
 _CHART_HOUSE_SUBNAV = [
     ("/chart-house", "Overview"),
@@ -1987,11 +2050,9 @@ _CHART_HOUSE_SUBNAV = [
     ("/engineering/merge-queue", "Merge queue"),
     ("/engineering/changelog", "Changelog"),
     ("/products/release-notes", "Release Notes"),
-    # Projects (CQ·160, issue_01M57NRMZSZW5B5VNWCM4HVZPV): the project index
-    # listing the viewer's in-scope projects, each linking to its own
-    # /projects/<name> page. Under Chart House alongside the per-project work
-    # views, the same area a /projects/<name> page belongs to.
-    ("/projects", "Projects"),
+    # Projects (CQ·160, issue_01M57NRMZSZW5B5VNWCM4HVZPV) led its own entry
+    # here until 2026-11-15 (design-critic problem 1, the operator approved), when it
+    # became the lead of its own area and subnav (_PROJECTS_SUBNAV) instead.
     # Blockers sits immediately after the lifecycle four rather than inside it.
     # ARCH-373 fixed the first three as the order work MOVES; this is the work
     # that is NOT moving — blocked on the operator — which is why it was invisible while
@@ -2004,14 +2065,19 @@ _CHART_HOUSE_SUBNAV = [
     ("/engineering/blockers", "Blockers"),
 ]
 
-# Crews (issue_01M08YM8MTNSTAEG1NV7E2GYRV): the base page leads, Roster
-# (moved from Chart House) follows — the same "overview, then reference"
-# shape Chart House itself uses. Policy (issue_01M1F1E59D38JMZ8WJVKH6W1AY,
-# epic issue_01M0C91CGDR0YT8T5ERX2HD2HS) joins beside Roster: both answer
-# "who can do what," Roster naming the agents and Policy naming what's denied
-# to them for a given agent/crew/model triple.
-_CREWS_SUBNAV = [
-    ("/crews", "Overview"),
+# Projects (design-critic problem 1, the operator approved 2026-11-15),
+# replacing _CREWS_SUBNAV: the project index leads — the same row Crews'
+# own base page and /projects list, registry unit slugs, and
+# crews_build._row already links each crew to its project page — then
+# Crews (issue_01M08YM8MTNSTAEG1NV7E2GYRV, its base page, demoted from the
+# rail to this subnav's second entry), Past runs, Roster (moved from Chart
+# House) and Policy (issue_01M1F1E59D38JMZ8WJVKH6W1AY, epic
+# issue_01M0C91CGDR0YT8T5ERX2HD2HS): Roster and Policy both answer "who can
+# do what," Roster naming the agents and Policy naming what's denied to
+# them for a given agent/crew/model triple.
+_PROJECTS_SUBNAV = [
+    ("/projects", "Projects"),
+    ("/crews", "Crews"),
     # Past runs (CQ·160, issue_01M57NRMZSZW5B5VNWCM4HVZPV): the click-through
     # from /crews to a crew's finished runs over a caller-chosen window. Was
     # reachable only through a "view all" link on /crews; now in the subnav.
@@ -2128,7 +2194,7 @@ _DASHBOARD_ONLY_PATHS: set[str] = {
 # widens with `_DASHBOARD_ONLY_PATHS` for the trimmed-subnav pages a prefix
 # match cannot catch (see above).
 _CHART_HOUSE_PATHS = {href for href, _ in _CHART_HOUSE_SUBNAV}
-_CREWS_PATHS = {href for href, _ in _CREWS_SUBNAV}
+_PROJECTS_PATHS = {href for href, _ in _PROJECTS_SUBNAV}
 _ARCHIVES_PATHS = {href for href, _ in _ARCHIVES_SUBNAV}
 _DOCUMENTS_PATHS = {href for href, _ in _DOCUMENTS_SUBNAV}
 _DASHBOARD_PATHS = {href for href, _ in _DASHBOARD_SUBNAV} | _DASHBOARD_ONLY_PATHS
@@ -2141,13 +2207,16 @@ def _active_area(current: str) -> str:
 
     Checked as explicit path sets rather than one `startswith("/engineering")`
     rule: /engineering/e2e now belongs to Dashboards, /engineering/notes to
-    Archives, and /engineering/roster to Crews, so a page under the old
-    Engineering URL space no longer implies Chart House the way it used to.
-    `_CREWS_PATHS` is checked BEFORE the `startswith("/engineering")`
-    fallback specifically because /engineering/roster would otherwise still
-    match that prefix and misroute to Chart House — the one page this reshape
-    moved OUT of the Engineering-prefixed area it still lives under a URL in.
-    The fallback's own target is `/chart-house`, the area's landing page
+    Archives, and /engineering/roster and /engineering/policy to Projects
+    (moved to Crews 2026-08-21, issue_01M08YM8MTNSTAEG1NV7E2GYRV; Crews
+    folded into Projects 2026-11-15, design-critic problem 1, the operator approved),
+    so a page under the old Engineering URL space no longer implies Chart
+    House the way it used to. `_PROJECTS_PATHS` is checked BEFORE the
+    `startswith("/engineering")` fallback specifically because
+    /engineering/roster and /engineering/policy would otherwise still match
+    that prefix and misroute to Chart House — the two pages this reshape
+    moved OUT of the Engineering-prefixed area they still live under a URL
+    in. The fallback's own target is `/chart-house`, the area's landing page
     since issue_01M0JFSVSGZW7A4RD77YNG395B, not the `/engineering/issues` URL
     that used to double as both a sub-page and the top-level nav's own href.
 
@@ -2168,14 +2237,16 @@ def _active_area(current: str) -> str:
         return "/archives"
     if current in _DOCUMENTS_PATHS or current.startswith(("/room", "/reference")):
         return "/reference"
-    if current in _CREWS_PATHS:
-        return "/crews"
+    # /projects/<name> (CQ·160, moved out of Chart House 2026-11-15,
+    # design-critic problem 1, the operator approved): the per-project detail page
+    # lives under the same area as the /projects index, so its nav
+    # highlights Projects. A prefix match, since the name is dynamic.
+    # Checked together with `_PROJECTS_PATHS` (Projects, Crews, Past runs,
+    # Roster, Policy) so every one of the area's pages, fixed or dynamic,
+    # resolves to the same href.
+    if current in _PROJECTS_PATHS or current.startswith("/projects"):
+        return "/projects"
     if current in _CHART_HOUSE_PATHS or current.startswith("/engineering"):
-        return "/chart-house"
-    # /projects/<name> (CQ·160): the per-project detail page lives under the
-    # same area as the /projects index in the Chart House subnav, so its nav
-    # highlights Chart House. A prefix match, since the name is dynamic.
-    if current.startswith("/projects"):
         return "/chart-house"
     return "/"
 
@@ -2199,15 +2270,17 @@ def nav_component(current: str, tier: str = "full", links=None) -> str:
 
     Two levels: a sticky primary rail and an optional sub-strip. The two
     tiers get genuinely different rails, mirroring the Keel's own vaults for
-    the full tier (Home · Dashboards · Chart House · Crews · Archives ·
+    the full tier (Home · Dashboards · Projects · Chart House · Archives ·
     Documents; epics issue_01M0EHQHQ7M39K811XKX1BAG98,
-    issue_01M08YM8MTNSTAEG1NV7E2GYRV and issue_01M0TKX6DW2E1TXGN9QT6K61J5)
-    rather than a filtered slice of it for the narrow tier (Home · Reading
-    Room · Writing Desk, `_NARROW_LINKS`) — the narrow tier's two document
-    pages have no full-tier subnav to be found in, so they stay primaries of
-    their own. Every full-tier primary has a sub-strip now (Documents,
-    Chart House, Crews, Archives, Dashboards); the narrow tier never renders
-    one, since its three pages are each already the full page.
+    issue_01M08YM8MTNSTAEG1NV7E2GYRV and issue_01M0TKX6DW2E1TXGN9QT6K61J5,
+    with Crews folded into Projects 2026-11-15, design-critic problem 1, the
+    operator approved) rather than a filtered slice of it for the narrow tier (Home ·
+    Reading Room · Writing Desk, `_NARROW_LINKS`) — the narrow tier's two
+    document pages have no full-tier subnav to be found in, so they stay
+    primaries of their own. Every full-tier primary has a sub-strip now
+    (Documents, Chart House, Projects, Archives, Dashboards); the narrow
+    tier never renders one, since its three pages are each already the full
+    page.
     """
     if links is None:
         links = _DEFAULT_LINKS if tier == "full" else _NARROW_LINKS
@@ -2263,8 +2336,8 @@ def nav_component(current: str, tier: str = "full", links=None) -> str:
         subnav = _subnav_html(_DASHBOARD_SUBNAV, current, "Dashboards")
     elif active_area == "/chart-house":
         subnav = _subnav_html(_CHART_HOUSE_SUBNAV, current, "Chart House")
-    elif active_area == "/crews":
-        subnav = _subnav_html(_CREWS_SUBNAV, current, "Crews")
+    elif active_area == "/projects":
+        subnav = _subnav_html(_PROJECTS_SUBNAV, current, "Projects")
     elif active_area == "/archives":
         subnav = _subnav_html(_ARCHIVES_SUBNAV, current, "Archives")
     elif active_area == "/reference":
@@ -2297,6 +2370,27 @@ def stat_card(label: str, value: str, delta: str | None = None,
         f'  <div class="statcard-value num">{escape(value)}</div>'
         f'{delta_html}\n'
         f'</article>'
+    )
+
+
+_VALID_GLANCE_STATES = frozenset({"ok", "warn", "err", "muted"})
+
+
+def glance_tile(label: str, value: str, note: str, state: str, href: str) -> str:
+    """One tile in a page's glance strip: a link to `href` — its own
+    section's anchor — carrying a label, a value, a note and a signal
+    `state`. `state` outside `ok|warn|err|muted` falls back to `muted`
+    rather than raising, so a caller's bug degrades a tile's colour, not the
+    page. Colour is never the only signal: spell the state as a word in
+    `note` too (SC 1.4.1) — this function does not do that for you."""
+    safe_state = state if state in _VALID_GLANCE_STATES else "muted"
+    return (
+        f'<a class="glance-tile gt-{safe_state}" href="{escape(href, quote=True)}" '
+        f'data-state="{safe_state}">'
+        f'<div class="gt-label">{escape(label)}</div>'
+        f'<div class="gt-value">{escape(value)}</div>'
+        f'<div class="gt-note">{escape(note)}</div>'
+        f'</a>'
     )
 
 

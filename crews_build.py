@@ -63,11 +63,17 @@ also on a successful answer whose payload omits the key — so this page
 null-checks it regardless of what `available` says, and renders a degraded
 answer as degraded, naming `reason`, never as "no runs". A per-crew "in
 flight" count on each row and the full list under "Live Bosun state" both
-read from this one call. **This is dispatched-run state, not co-session
-state** — see the footnote on the page itself and item 1c of
-issue_01M08YM8MTNSTAEG1NV7E2GYRV's 2026-09-02 comment: ADR-0050 keeps
-Orient off the Bosun's control channel, so a working CO session (as opposed
-to a run it dispatched) is not visible here today.
+read from this one call.
+
+**Crew sessions** (CQ·89) come from `library_client.list_live_sessions()`,
+the Library's `GET /sessions`, which forwards the run register's sessions
+under the contract `agent-platform/contracts/run-register-api-sessions`.
+ADR-0050 keeps Orient off the Bosun's control channel, so this chain route is
+the only way a working co with nothing dispatched shows here. A working
+session marks its crew's "In flight" cell, its last event feeds "Last
+activity", and the "Crew sessions" section lists every session the viewer may
+see. Attribution and the free-text bound are `_sessions_by_repo`'s and
+`_working_on_html`'s docstrings.
 
 **Course progress is NOT rendered here, and that is settled rather than
 pending** (the operator, 2026-09-03: "Isn't course progress already covered in the
@@ -98,31 +104,42 @@ holding the value that would falsify the claim at render time, as
 `security_build` does.
 
 **Sessions and runs, in flight and past** (issue_01M15C5W1GFGC81CW7YNCB0CP9,
-The operator 2026-08-29): now built, and it turned out to need neither a Library nor
-an agent-platform client — the two gaps above were about `GET /runs` (the
-Bosun's live in-memory state) and `GET /courses`; this is a different
-question, "what actually ran," which was already sitting in
-`~/Convivy/agent-runs/<date>/{run-*,co-*}/{meta,cost,outcome}.json` the whole
-time (measured against the live corpus 2026-08-25..2026-08-29, issue thread
-comment 1354 — 1007 session records, 960 run records, every field this page
-uses present on every record it reads). Each crew row that dispatched a run
-in the last `RUNS_DEFAULT_WINDOW_DAYS` days gets an expander: session
-context (role, start, model — or "not recorded" when a field genuinely
-isn't captured), then every run underneath it with the epic's six fields —
-agent, what it was dispatched for, duration, model, cost, and what it did.
-Capped per crew (`RUNS_PANEL_LIMIT`) with a link to `/crews/runs`, the
-click-through to the same list over a caller-chosen window
-(`from`/`to`, one crew at a time, clamped to `RUNS_MAX_WINDOW_DAYS` so a
-hand-typed range can't force an unbounded directory scan).
+the operator 2026-08-29). A run's full history (CQ·153, E23,
+issue_01M4WXCWC5YSWSGGHR33S6EXFG) comes from the Library's finished-run
+records (`library_client.list_finished_runs`, each one a `model_resolution`
+signal the Bosun writes once a dispatched run ends), merged with the live
+register (`library_client.list_live_runs`) by run id so a run moving from in
+flight to finished appears exactly once — never in both places and never in
+neither. **No module here reads a run's own directory**: this page holds no
+copy of `~/Convivy/agent-runs`, and a run-history render is the same on any
+machine that can reach the Library, including one that never ran a crew.
+
+A record written before the Bosun's own `crew`/`purpose`/`started_at`/
+`ended_at`/`duration_s`/`trial` change (agent-platform#1107) carries none of
+those six fields — rendered as "not recorded" or an em dash, never dropped,
+with `produced_at` standing in for the missing `started_at` for ordering and
+display. The record carries no dispatch task sentence, label, dispatching
+co-session, or PR/file count, so the "Dispatched for" cell shows the run's
+purpose and work item instead, and the outcome cell drops the PR/file
+counts it used to carry from a local `outcome.json`.
+
+Each crew row that has a run in the last `RUNS_DEFAULT_WINDOW_DAYS` days gets
+an expander: every run underneath it, grouped by the crew that dispatched it
+(or "dispatching crew not recorded" for a pre-#1107 record), with agent, what
+it was dispatched for, duration, model, cost, and outcome. Capped per crew
+(`RUNS_PANEL_LIMIT`) with a link to `/crews/runs`, the click-through to the
+same list over a caller-chosen window (`from`/`to`, one crew at a time,
+clamped to `RUNS_MAX_WINDOW_DAYS` so a hand-typed range can't force an
+unbounded Library read). When the Library cannot be reached for the
+finished-run read, the run history says so in place of itself rather than
+rendering empty or falling back to a local file.
 """
 from __future__ import annotations
 
 import datetime as dt
-import json
 import logging
 from collections import defaultdict
 from html import escape
-from pathlib import Path
 from urllib.parse import quote
 
 import chart_house_build as ch
@@ -138,42 +155,34 @@ OUT = STATE_ROOT / "site"
 
 _logger = logging.getLogger(__name__)
 
-# --- sessions and runs, read directly from local run directories ------------
+# --- sessions and runs, read from the Library's finished-run records --------
 #
 # issue_01M15C5W1GFGC81CW7YNCB0CP9: "the Crews page is supposed to show
 # sessions, subagent runs including tasks and costs, both currently in flight
-# and past." Measured against the live corpus 2026-08-25..2026-08-29
-# (issue thread, comment 1354) before writing any of this:
+# and past." CQ·153 (E23, issue_01M4WXCWC5YSWSGGHR33S6EXFG) moved the "past"
+# half off local run directories and onto the Library's finished-run records
+# (`library_client.list_finished_runs`, one `model_resolution` signal per
+# dispatched run the Bosun's `agentctl` ends), merged with the live register
+# (`library_client.list_live_runs`) by run id:
 #
-# - Every co session writes `~/Convivy/agent-runs/<date>/co-<id>/meta.json`
-#   (`kind: "co-session"`), nine fields, all present on all 1007 records
-#   sampled. `ended_at` does not exist on ANY of them — a session's duration
-#   is `heartbeat_at - started_at`, a LOWER BOUND, never rendered as a
-#   finished duration. `model` is empty on 980/1007.
-# - Every run writes `~/Convivy/agent-runs/<date>/run-*/{meta,cost,outcome}.json`.
-#   `cost.json` and `outcome.json` are ABSENT (not empty) while a run is still
-#   in flight — `ended_at: null` on `meta.json` is the in-flight signal, and
-#   the other two files simply don't exist yet.
-# - A run's own `meta.repo` is the crew attribution (e.g. "convivy-orient")
-#   — authoritative, unlike a session's `product` field,
-#   which is only the basename of `cwd` (a worktree slug for a dispatched
-#   agent, not a clean product name).
-# - The join from a run to its dispatching session is `meta.co_session`,
-#   present on every run. A session that started before the read window
-#   simply won't resolve — rendered as "session not recorded", never as a
-#   dropped run.
+# - A finished run's own `repo` is the crew attribution — authoritative,
+#   the same role `meta.repo` played on the local file this replaced.
+# - A run present in BOTH the live register and the finished records is
+#   finished: it counts toward the panel and the in-flight total exactly
+#   once, from the finished side, and never appears in "Live Bosun state".
+# - A record written before the Bosun's own `crew`/`purpose`/`started_at`/
+#   `ended_at`/`duration_s`/`trial` change (agent-platform#1107) carries none
+#   of those six fields; rendered as "not recorded" or an em dash, never
+#   dropped, with `produced_at` standing in for a missing `started_at`.
+# - The record carries no dispatch task sentence, label, dispatching
+#   co-session, or PR/file count — gaps against the old local-file shape,
+#   not bugs to work around. The "Dispatched for" cell shows purpose and
+#   work item instead; the outcome cell carries no PR/file counts.
 #
-# Local file reads only, no `library_client` addition: this data isn't the
-# Library's, and dashboard_build/chart_house_build already read this same
-# tree the same way for cost.
-#
-# **Bounded, on purpose.** ~200 sessions and ~190 runs land per day, so
-# reading the whole corpus on every render doesn't scale. `_date_dirs` only
-# ever opens the date directories inside the requested window, never walks
-# `AGENT_RUNS_ROOT` itself.
-AGENT_RUNS_ROOT = Path.home() / "Convivy" / "agent-runs"
-WORKTREES_ROOT = Path.home() / "Convivy" / "worktrees"
-CONVIVY_ROOT = Path.home() / "Convivy"
+# **Bounded, on purpose.** `RUNS_MAX_WINDOW_DAYS` clamps the window a
+# hand-typed `from`/`to` range can ask for, same as before; `/crews/runs`
+# also narrows the read to one crew via the Library's `repo` filter, so it
+# does not have to page through every other crew's runs in the same window.
 
 # The recent slice shown inline on /crews, and this page's own default when
 # no explicit range is given.
@@ -221,63 +230,13 @@ def _crew_name_overrides() -> dict[str, str]:
             if key in repo_to_display}
 
 
-def _read_json(path: Path) -> dict | None:
-    """None on anything that means "not there yet" — a run mid-flight has no
-    cost.json or outcome.json at all, which is a fact to render, not an
-    error to raise.
-
-    Also None on a syntactically valid JSON value of the wrong shape (a
-    list, `null`, a bare string): these files are written by many
-    independent dispatch processes and validated against no schema before
-    this page reads them, so a wrong-shaped record is as unusable as a
-    missing one, and treating it that way keeps one bad file from taking
-    down every crew's panel via AttributeError on the next `.get()`.
-
-    A missing file is the ordinary in-flight case (no cost.json/outcome.json
-    yet) and isn't logged. An existing-but-corrupt or wrong-shaped file is a
-    write nothing should ever produce, so it's logged server-side — never on
-    the page itself — to keep a future writer bug observable rather than
-    silently indistinguishable from "nothing there"."""
-    try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return None
-    except (json.JSONDecodeError, OSError) as exc:
-        _logger.warning("crews_build: %s is not readable JSON (%s) — treated as absent", path, exc)
-        return None
-    if not isinstance(value, dict):
-        _logger.warning("crews_build: %s parsed to %s, not a dict — treated as absent",
-                        path, type(value).__name__)
-        return None
-    return value
-
-
-def _date_dirs(since: dt.date, until: dt.date) -> list[Path]:
-    """Every existing date directory in [since, until], oldest first. This is
-    the bound: only the days actually asked for are opened, never a walk of
-    AGENT_RUNS_ROOT.
-
-    Breaks before incrementing past `until` when `until` is `date.max` —
-    `d += timedelta(days=1)` would otherwise raise OverflowError on the final
-    iteration, reachable by any full-tier caller via `?to=9999-12-31`."""
-    out = []
-    d = since
-    while d <= until:
-        p = AGENT_RUNS_ROOT / d.isoformat()
-        if p.is_dir():
-            out.append(p)
-        if d == dt.date.max:
-            break
-        d += dt.timedelta(days=1)
-    return out
-
-
 def _parse_date(value: str | None) -> dt.date | None:
     """`fromisoformat` only ever produces a year in `[MINYEAR, MAXYEAR]` —
     exactly `date.min`/`date.max`'s range — so it raises `ValueError` for
     every malformed or out-of-range string, never `OverflowError`. The real
-    protection against boundary dates is `_sub_days_clamped` and the
-    pre-increment break in `_date_dirs`, both covered by direct tests."""
+    protection against boundary dates is `_sub_days_clamped` and
+    `_window_to_datetimes`'s own handling of `date.max`, both covered by
+    direct tests."""
     if not value:
         return None
     try:
@@ -294,6 +253,20 @@ def _sub_days_clamped(d: dt.date, days: int) -> dt.date:
         return d - dt.timedelta(days=days)
     except OverflowError:
         return dt.date.min
+
+
+def _window_to_datetimes(since: dt.date, until: dt.date) -> tuple[dt.datetime, dt.datetime]:
+    """`since`/`until` (inclusive calendar dates) to naive-UTC datetimes
+    covering both whole days, for `library_client.list_finished_runs` —
+    `until` runs through its last microsecond rather than its midnight, so a
+    caller asking for "today" gets today's runs, not none of them.
+
+    `dt.datetime.combine` cannot overflow past `datetime.min`/`datetime.max`
+    for any `date.min`/`date.max` input, unlike the day-by-day walk the old
+    local-file reader needed to guard against — a hand-typed `?to=9999-12-31`
+    is safe here with no clamping of its own."""
+    return (dt.datetime.combine(since, dt.time.min),
+            dt.datetime.combine(until, dt.time(23, 59, 59, 999999)))
 
 
 def resolve_window(query: dict | None) -> tuple[dt.date, dt.date, bool]:
@@ -316,111 +289,13 @@ def resolve_window(query: dict | None) -> tuple[dt.date, dt.date, bool]:
     return since, until, True
 
 
-def _str_field(d: dict, key: str) -> str | None:
-    """`d[key]` if it's actually a string, else None — a wrong-typed field is
-    as unusable as a missing one, and treating it that way is what keeps a
-    future writer bug from reaching a `.get()`, hash, or `len()` call
-    downstream that assumes the type `_read_json`'s dict check doesn't reach
-    (an `AttributeError`/`TypeError` one level below the file's own shape).
-    Logged server-side only when the field was actually present with the
-    wrong type — never for the ordinary case of a field simply absent."""
-    v = d.get(key)
-    if v is None or isinstance(v, str):
-        return v
-    _logger.warning("crews_build: field %r expected str, got %s — treated as absent",
-                    key, type(v).__name__)
-    return None
-
-
-def _list_field(d: dict, key: str) -> list:
-    v = d.get(key)
-    if v is None:
-        return []
-    if isinstance(v, list):
-        return v
-    _logger.warning("crews_build: field %r expected list, got %s — treated as empty",
-                    key, type(v).__name__)
-    return []
-
-
-def _normalize_run_meta(meta: dict) -> dict:
-    return {
-        **meta,
-        "run_id": _str_field(meta, "run_id"),
-        "repo": _str_field(meta, "repo"),
-        "agent": _str_field(meta, "agent"),
-        "label": _str_field(meta, "label"),
-        "task": _str_field(meta, "task"),
-        "model_resolved": _str_field(meta, "model_resolved"),
-        "co_session": _str_field(meta, "co_session"),
-        "started_at": _str_field(meta, "started_at"),
-        "ended_at": _str_field(meta, "ended_at"),
-    }
-
-
-def _normalize_session_meta(meta: dict) -> dict:
-    return {
-        **meta,
-        "kind": _str_field(meta, "kind"),
-        "session_id": _str_field(meta, "session_id"),
-        "cwd": _str_field(meta, "cwd"),
-        "started_at": _str_field(meta, "started_at"),
-        "heartbeat_at": _str_field(meta, "heartbeat_at"),
-        "model": _str_field(meta, "model"),
-    }
-
-
-def _normalize_outcome(outcome: dict) -> dict:
-    return {
-        **outcome,
-        "exit_status": _str_field(outcome, "exit_status"),
-        "prs_opened": _list_field(outcome, "prs_opened"),
-        "files_modified": _list_field(outcome, "files_modified"),
-    }
-
-
-def _load_session_records(date_dirs: list[Path]) -> dict[str, dict]:
-    """{session_id: meta} for every co-session directory in the window. A run
-    whose dispatching session started before the window just won't resolve
-    here — the caller renders that as "session not recorded"."""
-    out: dict[str, dict] = {}
-    for dd in date_dirs:
-        for d in sorted(dd.glob("co-*")):
-            meta = _read_json(d / "meta.json")
-            if meta is None:
-                continue
-            meta = _normalize_session_meta(meta)
-            if meta.get("kind") == "co-session" and meta.get("session_id"):
-                out[meta["session_id"]] = meta
-    return out
-
-
-def _load_run_records(date_dirs: list[Path]) -> list[dict]:
-    """One dict per run directory in the window: `meta.json` plus whatever
-    `cost.json`/`outcome.json` exist (None, not {}, when they don't — an
-    in-flight run's absence of them is meaningful and must survive to the
-    render)."""
-    out = []
-    for dd in date_dirs:
-        for d in sorted(dd.glob("run-*")):
-            meta = _read_json(d / "meta.json")
-            if meta is None:
-                continue
-            meta = _normalize_run_meta(meta)
-            if not meta.get("run_id"):
-                continue
-            outcome = _read_json(d / "outcome.json")
-            out.append({
-                "meta": meta,
-                "cost": _read_json(d / "cost.json"),
-                "outcome": _normalize_outcome(outcome) if outcome is not None else None,
-            })
-    return out
-
-
-def _elapsed_seconds(start, end) -> float | None:
-    s = orient_time.to_mst(start)
-    e = orient_time.to_mst(end)
+def _elapsed_seconds(start, end, *, assume_utc: bool = False) -> float | None:
+    """`assume_utc` matters for a naive `datetime` — a parsed ISO string
+    carrying its own offset (the old local-file shape) doesn't need it, but
+    `library_client`'s naive-UTC datetimes (the current shape) do, exactly
+    as `orient_time.to_mst`'s own docstring describes."""
+    s = orient_time.to_mst(start, assume_utc=assume_utc)
+    e = orient_time.to_mst(end, assume_utc=assume_utc)
     if s is None or e is None:
         return None
     return max((e - s).total_seconds(), 0.0)
@@ -496,27 +371,6 @@ def _fmt_duration(seconds: float | None) -> str:
     return f"{s}s"
 
 
-def _session_crew_and_role(cwd: str | None) -> tuple[str | None, str]:
-    """(crew_slug, role) from a session's `cwd`. `cwd` is what separates a
-    dispatched agent from the human co session that dispatched it, exactly
-    (issue thread, comment 1354): a dispatched agent sits under
-    `~/Convivy/worktrees/<slug>.<rest>`, a human session sits directly under
-    `~/Convivy/<slug>`. Neither shape -> (None, "other")."""
-    if not cwd:
-        return None, "other"
-    wt_prefix = str(WORKTREES_ROOT) + "/"
-    if cwd.startswith(wt_prefix):
-        rest = cwd[len(wt_prefix):]
-        slug = rest.split("/", 1)[0].split(".", 1)[0]
-        return (slug or None), "dispatched"
-    home_prefix = str(CONVIVY_ROOT) + "/"
-    if cwd.startswith(home_prefix):
-        rest = cwd[len(home_prefix):]
-        slug = rest.split("/", 1)[0]
-        return (slug or None), "human"
-    return None, "other"
-
-
 _EXIT_LABELS = {
     # healthy
     "completed": "completed",
@@ -534,152 +388,228 @@ _EXIT_LABELS = {
 }
 
 
-def _outcome_summary(outcome: dict | None, *, in_flight: bool) -> str:
-    """What a run did, in one line. `outcome.json` doesn't exist yet for an
-    in-flight run — that's "running", not "unknown"."""
+def _outcome_summary(exit_status: str | None, *, in_flight: bool) -> str:
+    """What a run did, in one line. A finished-run record's `exit_status` is
+    the only outcome field this repo reads (`library_client.FinishedRun`
+    carries no PR/file count — the local `outcome.json` this replaced did,
+    and that detail is gone with it, not dropped by this function)."""
     if in_flight:
         return "running"
-    if outcome is None:
+    if exit_status is None:
         return "no outcome recorded"
-    status = outcome.get("exit_status")
-    bits = [_EXIT_LABELS.get(status, status or "unknown")]
-    prs = outcome.get("prs_opened") or []
-    if prs:
-        bits.append(f"{len(prs)} PR{'s' if len(prs) != 1 else ''}")
-    files = outcome.get("files_modified") or []
-    if files:
-        bits.append(f"{len(files)} file{'s' if len(files) != 1 else ''}")
-    return " · ".join(bits)
+    return _EXIT_LABELS.get(exit_status, exit_status)
 
 
-def _run_view(run: dict, sessions: dict[str, dict]) -> dict:
-    """One run's meta+cost+outcome, normalized to exactly the six fields the
-    epic asked for plus what's needed to join it to a session.
+def _finished_run_view(fr: library_client.FinishedRun) -> dict:
+    """One finished run's record, normalized to the shape `_run_row_html`
+    and `_dispatched_for_html` share with `_live_run_view`'s in-flight rows.
 
-    `task` and `label` are carried RAW here, unclipped — clipping and the
-    task-over-label display preference are `_dispatched_for_html`'s job
-    (the operator, reading /crews, 2026-09-02: a bare dispatcher slug like "rev-170"
-    was winning over the readable task sentence on every run that had both;
-    counted against the live corpus, 2026-09-01..2026-09-02: label is never
-    the ONLY source when both exist — 182 of 272 runs carry both, 90 carry
-    task only, 0 carry label only — so preferring label was throwing away
-    the readable sentence for no gain)."""
-    meta = run["meta"]
-    cost = run["cost"]
-    outcome = run["outcome"]
-    started_at = meta.get("started_at")
-    ended_at = meta.get("ended_at")
-    in_flight = not ended_at
-    duration_s = None
-    if started_at and not in_flight:
-        duration_s = _elapsed_seconds(started_at, ended_at)
-    elif started_at and in_flight:
-        duration_s = _elapsed_seconds(started_at, orient_time.now())
-    session_id = meta.get("co_session")
+    `started_at` falls back to `produced_at` when the record predates the
+    Bosun's own `started_at` field (agent-platform#1107) — it is both this
+    row's displayed start and `_runs_by_crew`'s sort key, so an older record
+    still orders and renders rather than sorting as if it never happened.
+    `duration_s` falls back to `ended_at - started_at` when the record
+    predates `duration_s` itself but does carry both timestamps; a record
+    with neither renders "—", never a dropped run."""
+    duration_s = fr.duration_s
+    if duration_s is None and fr.started_at is not None and fr.ended_at is not None:
+        duration_s = max((fr.ended_at - fr.started_at).total_seconds(), 0.0)
     return {
-        "run_id": meta.get("run_id"),
-        "agent": meta.get("agent") or "—",
-        "task": meta.get("task"),
-        "label": meta.get("label"),
-        "started_at": started_at,
-        "ended_at": ended_at,
-        "in_flight": in_flight,
+        "run_id": fr.run,
+        "agent": fr.persona or "—",
+        "purpose": fr.purpose,
+        "work_item": fr.work_item,
+        "task": None,
+        "started_at": fr.started_at or fr.produced_at,
+        "ended_at": fr.ended_at,
+        "in_flight": False,
         "duration_s": duration_s,
-        "model": meta.get("model_resolved") or "—",
-        "cost_usd": cost.get("usd") if cost is not None else None,
-        "cost_known": cost is not None,
-        "outcome_text": _outcome_summary(outcome, in_flight=in_flight),
-        "session_id": session_id,
-        "session": sessions.get(session_id) if session_id else None,
+        "model": fr.model_resolved or fr.model or "—",
+        "cost_usd": fr.cost.usd if fr.cost is not None else None,
+        "cost_known": fr.cost is not None,
+        "outcome_text": _outcome_summary(fr.exit_status, in_flight=False),
+        "crew": fr.crew,
+        "activity_at": fr.ended_at or fr.started_at or fr.produced_at,
+    }
+
+
+def _live_run_view(run, now: dt.datetime) -> dict:
+    """One live-register row with no finished record yet, in the same shape
+    `_finished_run_view` produces. The live register carries a raw dispatch
+    `task` but no purpose or work item — `_dispatched_for_html` prefers
+    `task` when it is set, which is exactly the running-only case."""
+    duration_s = (_elapsed_seconds(run.started_at, now, assume_utc=True)
+                  if run.started_at is not None else None)
+    return {
+        "run_id": run.run_id,
+        "agent": run.agent or "—",
+        "purpose": None,
+        "work_item": None,
+        "task": run.task,
+        "started_at": run.started_at,
+        "ended_at": None,
+        "in_flight": True,
+        "duration_s": duration_s,
+        "model": "—",
+        "cost_usd": None,
+        "cost_known": False,
+        "outcome_text": _outcome_summary(None, in_flight=True),
+        "crew": None,
+        "activity_at": None,
     }
 
 
 def _dispatched_for_html(rv: dict) -> str:
-    """The "Dispatched for" cell: the task — a readable sentence — is
-    primary, clipped with click-to-expand (`_clippable`); the label — the
-    terse slug `agentctl` and the dashboard call this work unit by — rides
-    along as a small secondary handle rather than vanishing. A record with
-    no task at all falls back to showing the label as primary, since that's
-    genuinely all there is to show."""
-    task = rv["task"]
-    label = rv["label"]
+    """The "Dispatched for" cell. A live run with no finished record yet
+    carries no purpose or work item, only the live register's raw dispatch
+    `task` — shown clipped with click-to-expand, the one case `task` is set.
+    A finished run shows its purpose as primary text and its work item, when
+    present, as a secondary link to its issue page. A record with neither
+    purpose nor work item nor task shows an em dash."""
+    task = rv.get("task")
     if task:
-        secondary = f'<span class="cr-run-secondary">{escape(label)}</span>' if label else ""
-        return f'<span class="cr-run-primary">{_clippable(task)}</span>{secondary}'
-    if label:
-        return f'<span class="cr-run-primary">{escape(label)}</span>'
-    return '<span class="cr-run-primary">—</span>'
+        return f'<span class="cr-run-primary">{_clippable(task)}</span>'
+    purpose = rv.get("purpose")
+    work_item = rv.get("work_item")
+    if not purpose and not work_item:
+        return '<span class="cr-run-primary">—</span>'
+    primary = escape(purpose) if purpose else "—"
+    secondary = ""
+    if work_item:
+        href = f"/engineering/issues/{quote(work_item)}"
+        secondary = (f'<span class="cr-run-secondary">'
+                    f'<a href="{escape(href, quote=True)}">{escape(work_item)}</a></span>')
+    return f'<span class="cr-run-primary">{primary}</span>{secondary}'
 
 
-def _group_runs_by_crew(runs: list[dict], sessions: dict[str, dict]) -> dict[str, list[dict]]:
-    """{repo: [run_view, ...]}, newest first. Attribution is a run's OWN
-    `meta.repo` — authoritative — never a session's `cwd`, since one session
-    can in principle dispatch runs against more than one repo."""
+def _sibling_repo_rows(rows) -> dict[str, str]:
+    """{repo: row} for every repo the registry lists under a crew whose home
+    repo is one of `rows`, when that repo has no row of its own (`knowledge`
+    on the Library's row, `vivy-landing` on Vivy's). E23: a finished run is
+    never in neither list, and roster discovery gives these repos no row.
+
+    `rows` is already scoped to the viewer, and a sibling repo belongs to the
+    same project as its home repo, so this cannot place a run outside the
+    viewer's scope. An unreadable registry answers the empty dict: such a run
+    attributes to no row, the same as a repo no crew lists."""
+    try:
+        out: dict[str, str] = {}
+        for slug, unit in crew_registry.units().items():
+            home = crew_registry.home_repo(slug)
+            if home not in rows:
+                continue
+            for repo in unit.get("repos") or ():
+                if repo not in rows:
+                    out[repo] = home
+        return out
+    except crew_registry.RegistryUnavailable:
+        return {}
+
+
+def _runs_by_crew(finished_runs: list, live_runs: list, finished_ids: frozenset[str],
+                  now: dt.datetime, *, siblings: dict[str, str] | None = None,
+                  ) -> dict[str, list[dict]]:
+    """{repo: [run_view, ...]}, newest first — every finished run in the
+    window plus every live run NOT already finished, attributed to the crew
+    row by the record's own `repo` (the repo the run worked in), or by the
+    row `siblings` names for a repo with no row of its own. A live run
+    already in `finished_ids` is excluded here: it is finished, and
+    `_finished_run_view` already produced its row."""
+    siblings = siblings or {}
     out: dict[str, list[dict]] = defaultdict(list)
-    for run in runs:
-        repo = run["meta"].get("repo")
-        if not repo:
+    for fr in finished_runs:
+        if fr.repo:
+            out[siblings.get(fr.repo, fr.repo)].append(_finished_run_view(fr))
+    for run in live_runs:
+        if run.run_id and run.run_id in finished_ids:
             continue
-        out[repo].append(_run_view(run, sessions))
+        if run.repo:
+            out[siblings.get(run.repo, run.repo)].append(_live_run_view(run, now))
     for views in out.values():
-        views.sort(key=lambda v: v["started_at"] or "", reverse=True)
+        views.sort(key=lambda v: v["started_at"] or dt.datetime.min, reverse=True)
     return dict(out)
 
 
-def _live_runs_by_crew(runs: list) -> dict[str, list]:
+def _live_runs_by_crew(runs: list, finished_ids: frozenset[str], *,
+                       siblings: dict[str, str] | None = None) -> dict[str, list]:
     """{repo: [LiveRunRecord, ...]} from the Bosun's live register
     (`library_client.list_live_runs()`) — the "runs on foot right now"
-    column and panel, a different question from `_group_runs_by_crew`'s
-    local dispatch history."""
+    column and panel. A run already in `finished_ids` is finished, however
+    recently the register last saw it, so it is excluded here: it must not
+    double-count toward "in flight" once its finished record has landed.
+    `siblings` places a repo with no row of its own, as in `_runs_by_crew`."""
+    siblings = siblings or {}
     out: dict[str, list] = defaultdict(list)
     for run in runs:
+        if run.run_id and run.run_id in finished_ids:
+            continue
         if run.repo:
-            out[run.repo].append(run)
+            out[siblings.get(run.repo, run.repo)].append(run)
     return dict(out)
 
 
-def _sessions_by_crew(sessions: dict[str, dict]) -> dict[str, list[dict]]:
-    """{crew_slug: [session_meta, ...]} via `_session_crew_and_role`'s own
-    `cwd`-based split — the same join `_session_line` uses per-run, reused
-    here so "last activity" can look at every session's heartbeat, not just
-    the ones a run happens to reference."""
-    out: dict[str, list[dict]] = defaultdict(list)
-    for meta in sessions.values():
-        slug, _role = _session_crew_and_role(meta.get("cwd"))
-        if slug:
-            out[slug].append(meta)
+def _sessions_by_repo(sessions: list) -> dict[str, list]:
+    """{repo: [LiveSessionRecord, ...]} from the Library's `GET /sessions`.
+
+    **The Library's attribution is the one this page uses.** The run
+    register resolves a session's `crew` from its working directory by
+    containment in a registered project's home directory, and that is also
+    the slug its privacy filter checked. This page keys rows by repo, so
+    `crew_registry.home_repo` maps the project to the repo its home
+    directory names. Attribution is never re-derived from a session's own
+    `cwd` here: doing so would let the page and the privacy wall disagree
+    about which crew a session belongs to (CQ·89, constraint 2). A session
+    whose project has no home repo, or a registry that cannot be read,
+    attributes to no row; such a session still appears in the sessions list
+    under its own `crew` slug."""
+    out: dict[str, list] = defaultdict(list)
+    try:
+        for s in sessions:
+            repo = crew_registry.home_repo(s.crew) if s.crew else None
+            if repo:
+                out[repo].append(s)
+    except crew_registry.RegistryUnavailable:
+        return {}
     return dict(out)
+
+
+def _is_working(session) -> bool:
+    """A session the register says is alive and working. `alive` and
+    `state` come from the session's own state machine, never from heartbeat
+    age (the contract)."""
+    return session.alive is True and session.state == "working"
 
 
 def _last_activity_by_crew(slugs, *, live_runs_by_crew: dict[str, list],
                            runs_by_crew: dict[str, list[dict]],
-                           sessions_by_crew: dict[str, list[dict]],
-                           now: dt.datetime) -> dict[str, dt.datetime | None]:
+                           now: dt.datetime,
+                           live_sessions_by_crew: dict[str, list] | None = None,
+                           ) -> dict[str, dt.datetime | None]:
     """{slug: most-recent-activity-datetime-or-None}, the max of three
-    signals (the operator, reading /crews, 2026-09-02): a live in-flight run (activity
-    is NOW — `_run_view`/`_group_runs_by_crew`'s window bounds the other two,
-    so this is the one signal that can't just be read off a timestamp), the
-    newest local run record's `ended_at`/`started_at` in that same window,
-    and the newest session heartbeat in the window.
+    signals: a live in-flight run (activity is NOW — the window bounds the
+    other two, so this is the one signal that can't just be read off a
+    timestamp), the newest finished run's `activity_at` in that same window
+    (`ended_at`, else `started_at`, else `produced_at` — `_finished_run_view`'s
+    own fallback order), and a live session's last observed event. There is
+    no co-session heartbeat signal any more: the local co-session record this
+    once read is gone with the rest of the local run-directory read (CQ·153).
 
-    **`heartbeat_at` is the wrong signal for "is a crew live right now"**
-    (issue thread: it freezes on the `Stop` hook, so it calls every working
-    session stale) **and the right one for "when did something last happen"**,
-    which is what this column asks — keep that distinction if this ever gets
-    reused for a liveness check, which it must not become one of."""
+    **`last_event_age` is the live-session analogue of the old
+    `heartbeat_at` signal** — "when did something last happen", not "is a
+    crew live right now" — and must stay that, never a liveness check."""
     out: dict[str, dt.datetime | None] = {}
     for slug in slugs:
         candidates: list[dt.datetime] = []
         if live_runs_by_crew.get(slug):
             candidates.append(now)
         for rv in runs_by_crew.get(slug, []):
-            ts = orient_time.to_mst(rv.get("ended_at") or rv.get("started_at"))
+            ts = orient_time.to_mst(rv.get("activity_at"), assume_utc=True)
             if ts is not None:
                 candidates.append(ts)
-        for meta in sessions_by_crew.get(slug, []):
-            ts = orient_time.to_mst(meta.get("heartbeat_at"))
-            if ts is not None:
-                candidates.append(ts)
+        for s in (live_sessions_by_crew or {}).get(slug, []):
+            age = s.last_event_age
+            if isinstance(age, (int, float)) and not isinstance(age, bool) and age >= 0:
+                candidates.append(now - dt.timedelta(seconds=age))
         out[slug] = max(candidates) if candidates else None
     return out
 
@@ -869,6 +799,20 @@ def _visible_repos(scope: frozenset[str], whole_fleet: bool) -> frozenset[str] |
     return crew_registry.repos_in_scope(scope)
 
 
+def _non_home_repos() -> frozenset[str]:
+    """Every repo a crew lists besides its home repo. An unreadable registry
+    answers the empty set, the same way `_sibling_repo_rows` degrades."""
+    try:
+        return frozenset(
+            repo
+            for slug, unit in crew_registry.units().items()
+            if (home := crew_registry.home_repo(slug)) is not None
+            for repo in unit.get("repos") or ()
+            if repo != home)
+    except crew_registry.RegistryUnavailable:
+        return frozenset()
+
+
 def _roster_counts(scope: frozenset[str], whole_fleet: bool) -> dict[str, dict]:
     """{slug: {"label": str, "agents": n}} from roster_build's own payload —
     reused, not reimplemented, so this page can't disagree with the roster
@@ -876,12 +820,19 @@ def _roster_counts(scope: frozenset[str], whole_fleet: bool) -> dict[str, dict]:
 
     A roster project whose slug is not a repo the viewer's scope reaches
     (`_visible_repos`) is dropped before any row is built for it (E19·4) —
-    the same "filter before grouping" rule `issue_build.live_html` applies."""
+    the same "filter before grouping" rule `issue_build.live_html` applies.
+
+    The roster gives a repo like `www` or `knowledge` a row of its own, because
+    it has its own profile. This page is about crews, so such a repo stays off
+    it and `_sibling_repo_rows` places its runs on its crew's row."""
     roster = roster_build.load_roster()
     visible = _visible_repos(scope, whole_fleet)
+    non_home = _non_home_repos()
     out = {}
     for proj in roster["projects"]:
         if visible is not None and proj["slug"] not in visible:
+            continue
+        if proj["slug"] in non_home:
             continue
         agent_count = sum(len(lane["agents"]) for lane in proj["lanes"])
         label = _crew_name_overrides().get(proj["slug"], proj["label"])
@@ -909,7 +860,7 @@ _CREW_COLUMNS = ("name", "last_activity", "in_flight", "roster", "work",
 def _row(slug: str, label: str, agents: int, work: dict | None,
          leases: dict | None, cost: dict | None, refusals: int = 0, *,
          in_flight: int = 0, last_activity: dt.datetime | None = None,
-         now: dt.datetime | None = None) -> str:
+         now: dt.datetime | None = None, sessions_working: int = 0) -> str:
     active = work["active"] if work else 0
     in_review = work["in_review"] if work else 0
     work_cell = f"{active} active" + (f" · {in_review} in review" if in_review else "") \
@@ -943,7 +894,16 @@ def _row(slug: str, label: str, agents: int, work: dict | None,
     # this one (the operator: "a crew with no activity sorts last, never first").
     activity_sort = f"{last_activity.timestamp():.0f}" if last_activity else ""
     activity_cell = _fmt_ago((now - last_activity).total_seconds()) if last_activity else "—"
-    in_flight_cell = f"{in_flight} running" if in_flight else "—"
+    # A working co with nothing dispatched is in flight too (the operator, 2026-09-02:
+    # "the Bosun CO is working, but there's nothing indicating that"). The
+    # sort key stays the run count.
+    in_flight_parts = []
+    if in_flight:
+        in_flight_parts.append(f"{in_flight} running")
+    if sessions_working:
+        in_flight_parts.append("co working" if sessions_working == 1
+                               else f"{sessions_working} cos working")
+    in_flight_cell = " · ".join(in_flight_parts) or "—"
     return (f'<div class="cr-row" role="row">'
             f'<span class="cr-row-name" data-sort="{escape(label.lower(), quote=True)}">'
             f'{name_html}</span>'
@@ -981,22 +941,35 @@ def _crew_table_head_html() -> str:
     return f'<div class="cr-row cr-row-head" role="row">{"".join(cells)}</div>'
 
 
-def _session_line(run_view: dict) -> str:
-    """The session context for a group of runs: role, when it started, and
-    its model — or an honest "not recorded" when the join doesn't resolve,
-    never a silently dropped run (issue thread, comment 1354)."""
-    session = run_view["session"]
-    if session is None:
-        return "session not recorded" if run_view["session_id"] else "no session recorded"
-    _, role = _session_crew_and_role(session.get("cwd"))
-    role_label = {"dispatched": "dispatched agent", "human": "human session"}.get(role, "session")
-    started = orient_time.fmt(session.get("started_at")) or "—"
-    model = session.get("model") or "model not recorded"
-    return f"{role_label} · started {started} · {model}"
+def _dispatching_crew_label(slug: str | None, roster: dict, *, whole_fleet: bool) -> str:
+    """The group line's crew name. The record's `crew` is a project slug
+    (`bosun`), while `roster` is keyed by repo (`agent-platform`) and holds
+    only the viewer's visible rows, so the slug is matched as a row key
+    first and then through `crew_registry.home_repo`.
+
+    A dispatching crew that matches no visible row is named only to a
+    whole-fleet viewer. A scoped viewer sees "another crew": the run sits in
+    a repo they may see, but the crew that dispatched it may be one the
+    scope exists to hide, and naming it would leak that crew's existence.
+
+    `slug` is `None` for a pre-#1107 record or a live run with no finished
+    record, neither of which carries a dispatching crew."""
+    if slug is None:
+        return "dispatching crew not recorded"
+    info = roster.get(slug)
+    if info is None:
+        try:
+            repo = crew_registry.home_repo(slug)
+        except crew_registry.RegistryUnavailable:
+            repo = None
+        info = roster.get(repo) if repo else None
+    if info is not None:
+        return f"dispatched by {info['label']}"
+    return f"dispatched by {slug}" if whole_fleet else "dispatched by another crew"
 
 
 def _run_row_html(rv: dict) -> str:
-    started = orient_time.fmt(rv["started_at"]) if rv["started_at"] else "—"
+    started = orient_time.fmt(rv["started_at"], assume_utc=True) if rv["started_at"] else "—"
     if rv["in_flight"]:
         dur = f"running ({_fmt_duration(rv['duration_s'])} so far)"
     else:
@@ -1036,10 +1009,12 @@ def _run_columns_head_html() -> str:
             '</div>')
 
 
-def _runs_panel_html(slug: str, runs: list[dict], since: dt.date, until: dt.date) -> str:
+def _runs_panel_html(slug: str, runs: list[dict], since: dt.date, until: dt.date,
+                     roster: dict, *, whole_fleet: bool) -> str:
     """The crew panel's expand-into-run-detail (issue_01M15C5W1GFGC81CW7YNCB0CP9):
-    a native <details> — no JS needed — grouped by dispatching session so a
-    session's cost and its runs read together, capped at RUNS_PANEL_LIMIT with
+    a native <details> — no JS needed — grouped by the crew that DISPATCHED
+    each run (`rv["crew"]`, a finished record's own `crew` field; `None` for
+    a pre-#1107 record or a still-live run), capped at RUNS_PANEL_LIMIT with
     a link to the unbounded custom-window page for the rest."""
     if not runs:
         return ""
@@ -1047,14 +1022,14 @@ def _runs_panel_html(slug: str, runs: list[dict], since: dt.date, until: dt.date
     order: list[str | None] = []
     grouped: dict[str | None, list[dict]] = {}
     for rv in shown:
-        key = rv["session_id"]
+        key = rv["crew"]
         if key not in grouped:
             grouped[key] = []
             order.append(key)
         grouped[key].append(rv)
     groups_html = "".join(
         f'<div class="cr-run-session">'
-        f'<div class="cr-run-session-line">{escape(_session_line(grouped[key][0]))}</div>'
+        f'<div class="cr-run-session-line">{escape(_dispatching_crew_label(key, roster, whole_fleet=whole_fleet))}</div>'
         + "".join(_run_row_html(rv) for rv in grouped[key])
         + '</div>'
         for key in order)
@@ -1128,7 +1103,7 @@ def _collision(refusal) -> str:
 
 
 def _live_run_line_html(run) -> str:
-    started = orient_time.fmt(run.started_at) if run.started_at else "—"
+    started = orient_time.fmt(run.started_at, assume_utc=True) if run.started_at else "—"
     return (f'<div class="cr-live-run">'
             f'<span class="cr-live-run-repo">{escape(run.repo or "—")}</span>'
             f'<span class="cr-live-run-agent">{escape(run.agent or "—")}</span>'
@@ -1150,17 +1125,23 @@ def _visible_refusals(refusals: list, visible: frozenset[str] | None) -> list:
     return [r for r in refusals if r.product in visible]
 
 
-def _visible_live_runs(runs: list, visible: frozenset[str] | None) -> list:
+def _visible_live_runs(runs: list, visible: frozenset[str] | None,
+                       finished_ids: frozenset[str]) -> list:
     """Drop a live Bosun run whose own `repo` the viewer's scope does not
     reach (E19·4) — the raw "Live Bosun state" list is not keyed by roster
     slug the way the in-flight column is, so it needs its own filter rather
-    than inheriting one from `_roster_counts`."""
+    than inheriting one from `_roster_counts`. Also drop a run already in
+    `finished_ids`: it is finished, not on foot, however recently the
+    register last saw it (CQ·153 — a run appears here XOR in a crew's run
+    panel, never both)."""
+    out = [r for r in runs if not (r.run_id and r.run_id in finished_ids)]
     if visible is None:
-        return list(runs)
-    return [r for r in runs if r.repo in visible]
+        return out
+    return [r for r in out if r.repo in visible]
 
 
-def _live_runs_section_html(result, visible: frozenset[str] | None) -> str:
+def _live_runs_section_html(result, visible: frozenset[str] | None,
+                            finished_ids: frozenset[str]) -> str:
     """The real "Live Bosun state" panel (the operator, reading /crews, 2026-09-02:
     replacing the `awaiting_state` placeholder now that
     `library_client.list_live_runs()` exists). `available: False` is the
@@ -1174,7 +1155,7 @@ def _live_runs_section_html(result, visible: frozenset[str] | None) -> str:
     if not result.available:
         reason = result.reason or "no reason given"
         return ds.empty_state(f"Live Bosun state is unavailable right now — {reason}.")
-    runs = _visible_live_runs(result.runs, visible)
+    runs = _visible_live_runs(result.runs, visible, finished_ids)
     if not runs:
         return ds.empty_state("No runs on foot right now.")
     as_of = ""
@@ -1183,6 +1164,96 @@ def _live_runs_section_html(result, visible: frozenset[str] | None) -> str:
                 f'{escape(orient_time.fmt(result.generated_at, assume_utc=True))}.</p>')
     rows = "".join(_live_run_line_html(r) for r in runs)
     return as_of + f'<div class="cr-live-runs">{rows}</div>'
+
+
+# The longest working-on line this page shows, in characters, after its
+# whitespace is collapsed to single spaces (CQ·89, constraint 3).
+WORKING_ON_LIMIT = 140
+
+
+def _session_state_text(session) -> str:
+    """The register's own state-machine fields in words."""
+    if session.alive is False:
+        return "ended"
+    if session.alive is None or not session.state:
+        return "state unknown"
+    if session.state == "working":
+        return "working" if session.progressing is not False else "working, transcript not moving"
+    return session.state
+
+
+def _working_on_html(session, show_text: bool) -> str:
+    """The line a session wrote about itself, bounded.
+
+    **The text reaches only a whole-fleet viewer.** `working_on` is free text
+    the session wrote, and a black-box crew can hand its content to any
+    session it can message, where it lands in a normal crew's row that no row
+    filter has a reason to drop (CQ·89, constraint 1; ADR-0043's amendment).
+    This page cannot establish where a line came from. A whole-fleet viewer is
+    the operator, who already sees every crew, so nothing crosses a wall by
+    showing it to them. A scoped viewer sees the session's state and no text.
+
+    **What does reach the page is one line of at most `WORKING_ON_LIMIT`
+    characters**, whitespace collapsed and escaped, with no expander: a raw
+    cross-session message pasted whole has been seen in this field
+    (constraint 3), and the bound is the point."""
+    if not show_text:
+        return '<span class="cr-sess-quiet">shown to the whole-fleet view only</span>'
+    text = " ".join((session.working_on_text or "").split())
+    if not text:
+        return '<span class="cr-sess-quiet">nothing written</span>'
+    if len(text) > WORKING_ON_LIMIT:
+        text = text[:WORKING_ON_LIMIT - 1].rstrip() + "\u2026"
+    stale = ' <span class="cr-sess-quiet">(stale)</span>' if session.working_on_stale else ""
+    return f"{escape(text)}{stale}"
+
+
+def _session_line_html(session, show_text: bool) -> str:
+    ctx = (f"{session.ctx_pct:.0f}% context"
+           if isinstance(session.ctx_pct, (int, float)) and not isinstance(session.ctx_pct, bool)
+           else "context unknown")
+    runs = session.agent_run_count
+    runs_text = f"{runs} run{'s' if runs != 1 else ''} out" if runs else "no runs out"
+    last = (f"last event {_fmt_ago(session.last_event_age)} ago"
+            if isinstance(session.last_event_age, (int, float)) else "no event seen")
+    return (f'<div class="cr-sess">'
+            f'<span class="cr-sess-crew">{escape(session.crew or "—")}</span>'
+            f'<span class="cr-sess-name">{escape(session.session or "—")}</span>'
+            f'<span class="cr-sess-state">{escape(_session_state_text(session))}</span>'
+            f'<span class="cr-sess-meta">{escape(last)} · {escape(ctx)} · {escape(runs_text)}</span>'
+            f'<span class="cr-sess-doing">{_working_on_html(session, show_text)}</span>'
+            f'</div>')
+
+
+def _visible_sessions(sessions: list, by_repo: dict[str, list],
+                      visible: frozenset[str] | None) -> list:
+    """Every session for a whole-fleet viewer; for a scoped viewer, only the
+    sessions whose project's home repo is in reach (E19·4). A session that
+    attributes to no repo is dropped for a scoped viewer, the default-deny
+    rule `_visible_refusals` applies to an unattributed refusal."""
+    if visible is None:
+        return list(sessions)
+    return [s for repo, rows in by_repo.items() if repo in visible for s in rows]
+
+
+def _sessions_section_html(result, by_repo: dict[str, list],
+                           visible: frozenset[str] | None, show_text: bool) -> str:
+    """The crews' live sessions from the Library's `GET /sessions`. An
+    `available: False` answer names its reason and is never rendered as "no
+    sessions", which would look like the healthy empty case."""
+    if not result.available:
+        reason = result.reason or "no reason given"
+        return ds.empty_state(f"Session state is unavailable right now — {reason}.")
+    sessions = _visible_sessions(result.sessions, by_repo, visible)
+    if not sessions:
+        return ds.empty_state("No crew session is running right now.")
+    sessions.sort(key=lambda x: (not _is_working(x), x.crew or "", x.session or ""))
+    as_of = ""
+    if result.generated_at:
+        as_of = (f'<p class="cr-sub">As of '
+                f'{escape(orient_time.fmt(result.generated_at, assume_utc=True))}.</p>')
+    rows = "".join(_session_line_html(x, show_text) for x in sessions)
+    return as_of + f'<div class="cr-sessions">{rows}</div>'
 
 
 def live_html(scope: frozenset[str], whole_fleet: bool) -> str:
@@ -1202,22 +1273,42 @@ def live_html(scope: frozenset[str], whole_fleet: bool) -> str:
     lease_result = library_client.list_leases(state="all")
     refusals = _visible_refusals(library_client.list_lease_refusals(), visible)
     live_runs_result = library_client.list_live_runs()
+    live_sessions_result = library_client.list_live_sessions()
+    live_sessions_by_repo = _sessions_by_repo(
+        live_sessions_result.sessions if live_sessions_result.available else [])
     work = _work_by_crew(items)
     lease_counts = _leases_by_crew(lease_result.leases, items, policy=lease_result.policy)
     refusal_counts = _refusals_by_crew(refusals)
-    live_runs_by_crew = _live_runs_by_crew(live_runs_result.runs if live_runs_result.available else [])
     cost = ch._cost_rollup()
 
-    runs_since, runs_until, _ = resolve_window(None)
-    runs_date_dirs = _date_dirs(runs_since, runs_until)
-    session_records = _load_session_records(runs_date_dirs)
-    runs_by_crew = _group_runs_by_crew(_load_run_records(runs_date_dirs), session_records)
-    sessions_by_crew = _sessions_by_crew(session_records)
-
     now = orient_time.now()
+    runs_since, runs_until, _ = resolve_window(None)
+    since_dt, until_dt = _window_to_datetimes(runs_since, runs_until)
+    # The finished-run read is the one Library call this function catches:
+    # a Library outage here degrades the run history to "unavailable",
+    # never to a silent empty panel and never to a local-file fallback. No
+    # other read above or below is wrapped — a failure in any of them
+    # raises past this function, same as before, for server.py's own
+    # try/except and static fallback to handle.
+    try:
+        finished_runs = library_client.list_finished_runs(since_dt, until_dt)
+        history_unavailable = False
+    except library_client.LIBRARY_READ_ERRORS as exc:
+        _logger.warning("crews_build: finished-run read failed (%s) — "
+                        "run history is unavailable this render", exc)
+        finished_runs = []
+        history_unavailable = True
+
+    all_live_runs = live_runs_result.runs if live_runs_result.available else []
+    finished_ids = frozenset(fr.run for fr in finished_runs if fr.run)
+    siblings = _sibling_repo_rows(roster)
+    live_runs_by_crew = _live_runs_by_crew(all_live_runs, finished_ids, siblings=siblings)
+    runs_by_crew = _runs_by_crew(finished_runs, all_live_runs, finished_ids, now,
+                                 siblings=siblings)
+
     last_activity = _last_activity_by_crew(
-        roster, live_runs_by_crew=live_runs_by_crew, runs_by_crew=runs_by_crew,
-        sessions_by_crew=sessions_by_crew, now=now)
+        roster, live_runs_by_crew=live_runs_by_crew, runs_by_crew=runs_by_crew, now=now,
+        live_sessions_by_crew=live_sessions_by_repo)
 
     # Default order is most-recent-activity-first, not alphabetical (the operator,
     # reading /crews, 2026-09-02) — a crew this page has no activity signal
@@ -1233,10 +1324,17 @@ def live_html(scope: frozenset[str], whole_fleet: bool) -> str:
               lease_counts.get(slug), ch._cost_for(slug, cost),
               refusal_counts.get(slug, 0),
               in_flight=len(live_runs_by_crew.get(slug, [])),
-              last_activity=last_activity.get(slug), now=now)
-        + _runs_panel_html(slug, runs_by_crew.get(slug, []), runs_since, runs_until)
+              last_activity=last_activity.get(slug), now=now,
+              sessions_working=sum(1 for x in live_sessions_by_repo.get(slug, [])
+                                   if _is_working(x)))
+        + (_runs_panel_html(slug, runs_by_crew.get(slug, []), runs_since, runs_until, roster,
+                            whole_fleet=whole_fleet)
+           if not history_unavailable else "")
         + '</div>'
         for slug, info in sorted(roster.items(), key=lambda kv: _default_sort_key(kv[0])))
+    history_banner = (
+        ds.empty_state("Run history is unavailable: the Library could not be reached.")
+        if history_unavailable else "")
 
     # Newest first, and every one of them: a refusal exists only when two crews
     # reached for one fenced subtree, so the whole history is short enough to
@@ -1251,17 +1349,18 @@ def live_html(scope: frozenset[str], whole_fleet: bool) -> str:
     <p class="lede">Every crew at once: roster size, active work, held leases —
     alive, near expiry (with time left) or dead, a dead lease being a different
     answer from no lease — and a {ch.WINDOW_DAYS}-day
-    cost rollup, and the collisions the lease fence refused. A crew with dispatched
-    sessions in the last {RUNS_DEFAULT_WINDOW_DAYS} days carries a "runs" expander
-    underneath — what ran, for what, how long, on which model, at what cost, and
-    what it did. Sorted by last activity by default; click a column heading to
-    sort by it, click again to reverse.</p>
+    cost rollup, and the collisions the lease fence refused. A crew with a
+    finished or in-flight run in the last {RUNS_DEFAULT_WINDOW_DAYS} days carries
+    a "runs" expander underneath — what ran, for what, how long, on which model,
+    at what cost, and what it did. Sorted by last activity by default; click a
+    column heading to sort by it, click again to reverse.</p>
   </header>
   <div class="wrap">
     <div class="cr-table" id="cr-table">
       {_crew_table_head_html()}
       {rows or ds.empty_state("No crews discovered.")}
     </div>
+    {history_banner}
     <h2 class="cr-h2">Collisions <span class="cr-h2-note">all time</span></h2>
     <p class="cr-sub">Every time the lease fence refused one crew because
     another held the subtree. The same two crews meeting repeatedly on one root
@@ -1273,21 +1372,32 @@ def live_html(scope: frozenset[str], whole_fleet: bool) -> str:
     <div class="cr-cols">
       {collisions or ds.empty_state("No crew has been refused a lease.")}
     </div>
+    <h2 class="cr-h2">Crew sessions</h2>
+    <p class="cr-sub">Each crew's live sessions as the Bosun's run register reports
+    them, forwarded by the Library's <code>GET /sessions</code> and read fresh on
+    every load: whether a session is working, when it last did something, how full
+    its context is, how many runs it has out, and the line it wrote about what it
+    is doing. A private or walled-off crew's session is never served. The written
+    line shows only to the whole-fleet view, at most {WORKING_ON_LIMIT} characters,
+    because this page cannot tell where its text came from.</p>
+    {_sessions_section_html(live_sessions_result, live_sessions_by_repo, visible, whole_fleet)}
     <h2 class="cr-h2">Live Bosun state</h2>
     <p class="cr-sub">Runs the Bosun reports as on foot right now, across every
-    crew, read live from <code>GET /runs</code> — dispatched work only; a
-    working CO session that has not yet dispatched a run does not appear
-    here, since Orient reads the Bosun's run register, never its control
-    channel (ADR-0050).</p>
-    {_live_runs_section_html(live_runs_result, visible)}
+    crew, read live from <code>GET /runs</code>. Orient reads the Bosun's run
+    register through the Library, never its control channel (ADR-0050).</p>
+    {_live_runs_section_html(live_runs_result, visible, finished_ids)}
     <div class="footnote">Roster from /engineering/roster's own data, crew names
     per ADR-0042 where they differ from a repo's own label. Work and leases read
     live from the Library, joined by issue id; refusals carry their own product
-    and need no join. Live Bosun state reads <code>GET /runs</code> directly.
-    A crew's cost comes from the Library's finished-run records. Sessions and each
-    run's own row still come from local files under <code>~/Convivy/agent-runs</code>
-    — Orient holds no copy of them; a run's own "repo" field is what attributes
-    it to a crew. A crew name links to its project page when one exists.</div>
+    and need no join. A crew's cost and its run history both come from the
+    Library's finished-run records (<code>GET /signals?kind=model_resolution</code>);
+    Orient reads no run directory on disk. A finished run's own "repo" field is
+    what attributes it to a crew. Live runs and live sessions come from the
+    Library's <code>GET /runs</code> and <code>GET /sessions</code>; a live
+    session is attributed to the crew whose home directory it runs in, as the
+    run register resolves it, and a run present in both the live register and
+    the finished records counts once, as finished. A crew name links to its
+    project page when one exists.</div>
   </div>
 </div>
 <script>
@@ -1330,20 +1440,44 @@ def runs_html(query: dict | None, scope: frozenset[str], whole_fleet: bool) -> s
     product = (query.get("product") or "").strip()
 
     if product and product in roster:
-        date_dirs = _date_dirs(since, until)
-        sessions = _load_session_records(date_dirs)
-        run_records = _load_run_records(date_dirs)
-        runs = sorted(
-            (_run_view(r, sessions) for r in run_records if r["meta"].get("repo") == product),
-            key=lambda v: v["started_at"] or "", reverse=True)
-        shown = runs[:RUNS_PAGE_LIMIT]
-        rows_html = "".join(_run_row_html(rv) for rv in shown) or ds.empty_state(
-            f"No runs for {escape(roster[product]['label'])} in this window.")
-        more = len(runs) - len(shown)
-        more_note = f" (showing the most recent {RUNS_PAGE_LIMIT})" if more > 0 else ""
-        count_line = (f'{len(runs)} run{"s" if len(runs) != 1 else ""} for '
-                      f'{escape(roster[product]["label"])}, {since.isoformat()} '
-                      f'to {until.isoformat()}{more_note}')
+        since_dt, until_dt = _window_to_datetimes(since, until)
+        row_repos = [product] + sorted(
+            repo for repo, row in _sibling_repo_rows(roster).items() if row == product)
+        try:
+            finished_runs = library_client.list_finished_runs(since_dt, until_dt, repo=row_repos)
+            history_unavailable = False
+        except library_client.LIBRARY_READ_ERRORS as exc:
+            _logger.warning("crews_build: finished-run read failed for %r (%s) — "
+                            "run history is unavailable this render", product, exc)
+            finished_runs = []
+            history_unavailable = True
+        if history_unavailable:
+            rows_html = ds.empty_state(
+                "Run history is unavailable: the Library could not be reached.")
+            count_line = ""
+        else:
+            now = orient_time.now()
+            live_runs_result = library_client.list_live_runs()
+            all_live_runs = [r for r in
+                            (live_runs_result.runs if live_runs_result.available else [])
+                            if r.repo in row_repos
+                            # A run started after the window was not running
+                            # in it; one started earlier and still going was.
+                            and (r.started_at is None or r.started_at <= until_dt)]
+            finished_ids = frozenset(fr.run for fr in finished_runs if fr.run)
+            runs = sorted(
+                [_finished_run_view(fr) for fr in finished_runs if fr.repo in row_repos]
+                + [_live_run_view(r, now) for r in all_live_runs
+                   if not (r.run_id and r.run_id in finished_ids)],
+                key=lambda v: v["started_at"] or dt.datetime.min, reverse=True)
+            shown = runs[:RUNS_PAGE_LIMIT]
+            rows_html = "".join(_run_row_html(rv) for rv in shown) or ds.empty_state(
+                f"No runs for {escape(roster[product]['label'])} in this window.")
+            more = len(runs) - len(shown)
+            more_note = f" (showing the most recent {RUNS_PAGE_LIMIT})" if more > 0 else ""
+            count_line = (f'{len(runs)} run{"s" if len(runs) != 1 else ""} for '
+                          f'{escape(roster[product]["label"])}, {since.isoformat()} '
+                          f'to {until.isoformat()}{more_note}')
     else:
         rows_html = ds.empty_state("Pick a crew above to see its runs.")
         count_line = ""
@@ -1538,6 +1672,15 @@ border-radius:10px;padding:9px 13px;font-size:.84rem;}
 .cr .cr-live-run-agent{font-family:var(--mono);color:var(--ink-2);white-space:nowrap;}
 .cr .cr-live-run-task{color:var(--ink-2);}
 .cr .cr-live-run-when{font-family:var(--mono);color:var(--ink-3);white-space:nowrap;}
+.cr .cr-sessions{display:flex;flex-direction:column;gap:6px;}
+.cr .cr-sess{display:grid;grid-template-columns:150px 150px 190px 260px 1fr;gap:10px;
+align-items:start;border:1px solid var(--line);border-radius:10px;padding:9px 13px;
+font-size:.84rem;}
+.cr .cr-sess-crew{font-weight:560;}
+.cr .cr-sess-name{font-family:var(--mono);color:var(--ink-2);white-space:nowrap;}
+.cr .cr-sess-meta{color:var(--ink-3);}
+.cr .cr-sess-doing{color:var(--ink-2);overflow-wrap:anywhere;}
+.cr .cr-sess-quiet{color:var(--ink-3);font-style:italic;}
 .cr .cr-form{display:flex;flex-wrap:wrap;gap:14px;align-items:flex-end;
 margin:0 0 16px;font-size:.84rem;}
 .cr .cr-form label{color:var(--ink-2);}

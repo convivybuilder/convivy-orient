@@ -5,6 +5,7 @@ server tests); this pins the one thing added here: /activity discloses its
 own feed's staleness the same way /overview's Activity card judges it
 (issue_01M0TKX6DW2E1TXGN9QT6K61J5 comment 902).
 """
+import datetime as dt
 import json
 import shutil
 import subprocess
@@ -12,6 +13,7 @@ import subprocess
 import pytest
 
 import activity_build as ab
+import library_fake
 
 
 def _snap(generated_at, count=3):
@@ -220,71 +222,145 @@ console.log(JSON.stringify({ html: oldStyleOc({exit_status: "committed_not_pushe
     assert html["html"] == '<span class="bad">committed_not_pushed</span>'
 
 
-# --- thin rows: the page embeds no dispatch tree (issue_01M388E7WD8C83T5430YS88EJG)
+# --- the Library, not a file (issue_01M6DZKVJTMB9EDTQZYX284DDV) ------------
+#
+# agent-activity-report now records a session-activity summary (no `nodes`,
+# a `has_worker_tree` bool instead) and, separately, one `activity-session-tree`
+# memory per session each time its tree changes. These tests seed both
+# through `library_fake`, standing in for the Library over the wire.
 
 
-def _big_snapshot(sessions=3000, nodes_each=40):
-    node = {"exit_status": "completed", "started_at": "2026-09-01T00:05:00Z",
-            "agent": "orient-coder", "label": "a worker doing a thing " * 4,
-            "model": "claude-sonnet-5", "duration_s": 60, "usd": 0.5, "turns": 3,
-            "depth": 1, "prs_opened": [], "task": "a long task description " * 20}
-    return {"generated_at": "2026-09-01T00:10:00Z", "session_count": sessions,
-            "sessions": [{"session_id": f"s-{i}", "started_at": "2026-09-01T00:00:00Z",
-                          "ended_at": "2026-09-01T00:10:00Z", "origin": "dispatched",
-                          "product": "orient", "agent": "co", "label": f"session {i}",
-                          "total_usd": 1.0, "duration_s": 600, "worker_count": nodes_each,
-                          "main_loop_captured": True, "nodes": [node] * nodes_each}
-                         for i in range(sessions)]}
+def _session_row(session_id, *, product="orient", has_worker_tree=False, **extra):
+    row = {"session_id": session_id, "product": product,
+          "started_at": "2026-09-01T00:00:00Z", "ended_at": "2026-09-01T00:10:00Z",
+          "origin": "dispatched", "agent": "co", "label": f"session {session_id}",
+          "total_usd": 1.0, "duration_s": 600, "worker_count": 0,
+          "main_loop_captured": True, "has_worker_tree": has_worker_tree}
+    row.update(extra)
+    return row
 
 
-def test_the_page_stays_under_its_byte_budget_on_a_snapshot_far_past_one_page():
-    """3,000 sessions of 40 workers each is about 50 times the page's budget
-    when the trees are embedded; the rows alone must stay under 1.5 MB."""
-    snap = _big_snapshot()
-    full = len(json.dumps(snap))
-    html = ab._render(snap)
-    assert full > 30_000_000, "the fixture must be far larger than the budget"
-    assert len(html.encode("utf-8")) < 1_500_000, len(html)
+def _seed_summary(*, generated_at="2026-09-01T00:10:00Z", sessions=None, id="sig_act_summary"):
+    """Register one `activity-sessions-summary` memory in the shape
+    agent-platform's producer writes — `library_fake.seed_signal`'s own
+    `content` blob, read back by `ab._load_snapshot` through `get_signal_blob`."""
+    sessions = sessions if sessions is not None else []
+    content = json.dumps({"generated_at": generated_at, "session_count": len(sessions),
+                          "window_days": 7, "sessions": sessions})
+    return library_fake.seed_signal(
+        id=id, source="agent-activity-report", kind=ab.SUMMARY_KIND,
+        actor="agent-activity-report", ingested_by="bosun-agent",
+        product=ab.MEMORY_PRODUCT, privacy_class="internal", content=content)
 
 
-def test_thin_drops_only_the_tree():
-    snap = _big_snapshot(sessions=2, nodes_each=3)
-    out = ab.thin(snap)
-    assert all("nodes" not in s for s in out["sessions"])
-    assert [set(s) | {"nodes"} for s in out["sessions"]] == [set(s) for s in snap["sessions"]]
-    assert out["generated_at"] == snap["generated_at"]
-    assert all("nodes" in s for s in snap["sessions"]), "the input is not mutated"
+def _seed_tree(*, session_id, nodes, id, ingested_at=None):
+    """Register one `activity-session-tree` memory naming `session_id`."""
+    return library_fake.seed_signal(
+        id=id, source="agent-activity-report", kind=ab.TREE_KIND,
+        actor="agent-activity-report", ingested_by="bosun-agent",
+        product=ab.MEMORY_PRODUCT, privacy_class="internal",
+        meta={"session_id": session_id, "tree_sha256": "x"},
+        content=json.dumps(nodes), ingested_at=ingested_at)
 
 
-def test_session_nodes_finds_one_tree_and_answers_none_for_an_unknown_id(tmp_path, monkeypatch):
-    snap = _big_snapshot(sessions=3, nodes_each=2)
-    snap["sessions"][1]["nodes"] = [{"agent": "the-one"}]
-    f = tmp_path / "sessions.json"
-    f.write_text(json.dumps(snap))
-    monkeypatch.setattr(ab, "ACTIVITY_FILE", f)
-    assert ab.session_nodes("s-1") == [{"agent": "the-one"}]
+def test_live_html_renders_sessions_from_the_library_summary(monkeypatch):
+    """`/activity` renders the same rows from a Library stub as it used to
+    read from the file."""
+    library_fake.patch(monkeypatch)
+    _seed_summary(sessions=[_session_row("s-1")])
+    html = ab.live_html(frozenset(), True).replace(" ", "")
+    assert '"session_id":"s-1"' in html
+
+
+def test_live_html_scopes_sessions_to_the_viewers_projects(monkeypatch):
+    """E19·4, issue_01M35K5JQ7Z7MHYZGWRSB5F85M: a viewer scoped to one
+    project never sees a session whose product is outside it, in the
+    embedded JSON — backed by the Library stub, not a file."""
+    library_fake.patch(monkeypatch)
+    monkeypatch.setattr(ab.crew_registry, "repos_in_scope",
+                        lambda scope: frozenset({"in-scope-repo"}))
+    _seed_summary(sessions=[_session_row("s-0", product="in-scope-repo"),
+                           _session_row("s-1", product="out-of-scope-repo")])
+    html = ab.live_html(frozenset({"x"}), False).replace(" ", "")
+    assert '"session_id":"s-0"' in html
+    assert '"session_id":"s-1"' not in html
+
+
+def test_live_html_renders_unavailable_on_a_library_outage(monkeypatch):
+    """A Library outage renders the distinct "unavailable" page rather than
+    the empty-table state, which would read as no sessions logged."""
+    import urllib.error
+
+    def _raise(**kwargs):
+        raise urllib.error.URLError("connection refused")
+
+    monkeypatch.setattr(ab.library_client, "list_signals", _raise)
+    html = ab.live_html()
+    assert "unavailable" in html.lower()
+    assert 'id="tbl"' not in html
+    assert "No sessions match" not in html
+
+
+def test_session_nodes_fetches_the_newest_tree_for_a_known_session(monkeypatch):
+    """Every version of a session's tree is kept as its own memory; the walk
+    must land on the newest one."""
+    library_fake.patch(monkeypatch)
+    _seed_summary(sessions=[_session_row("s-1", has_worker_tree=True)])
+    _seed_tree(session_id="s-1", nodes=[{"agent": "old"}], id="sig_tree_old",
+              ingested_at=dt.datetime(2026, 9, 1, 0, 0, 0))
+    _seed_tree(session_id="s-1", nodes=[{"agent": "new"}], id="sig_tree_new",
+              ingested_at=dt.datetime(2026, 9, 1, 1, 0, 0))
+    assert ab.session_nodes("s-1") == [{"agent": "new"}]
+
+
+def test_session_nodes_answers_none_for_an_unknown_id(monkeypatch):
+    library_fake.patch(monkeypatch)
+    _seed_summary(sessions=[_session_row("s-1", has_worker_tree=True)])
     assert ab.session_nodes("nope") is None
     assert ab.session_nodes("") is None
 
 
-def test_session_nodes_answers_an_out_of_scope_session_like_an_unknown_id(tmp_path, monkeypatch):
+def test_session_nodes_skips_the_tree_read_when_has_worker_tree_is_false(monkeypatch):
+    """Step 2 of the spec: a session the summary marks with no worker tree
+    answers `[]` with no further Library read at all."""
+    library_fake.patch(monkeypatch)
+    _seed_summary(sessions=[_session_row("s-1", has_worker_tree=False)])
+    calls = []
+
+    def _spy(**kwargs):
+        calls.append(kwargs)
+        return iter(())
+
+    monkeypatch.setattr(ab.library_client, "iter_signals", _spy)
+    assert ab.session_nodes("s-1") == []
+    assert calls == []
+
+
+def test_session_nodes_answers_an_out_of_scope_session_like_an_unknown_id_and_reads_no_tree(
+        monkeypatch):
     """E19·4, issue_01M35K5JQ7Z7MHYZGWRSB5F85M: a session whose product the
     registry lists under no project in the viewer's scope must answer
-    byte-identically to an unknown id, never a distinguishable refusal —
-    the same reasoning the issue/signal/reference-doc detail routes already
-    apply."""
-    snap = _big_snapshot(sessions=2, nodes_each=1)
-    snap["sessions"][0]["product"] = "in-scope-repo"
-    snap["sessions"][1]["product"] = "out-of-scope-repo"
-    f = tmp_path / "sessions.json"
-    f.write_text(json.dumps(snap))
-    monkeypatch.setattr(ab, "ACTIVITY_FILE", f)
+    byte-identically to an unknown id, never a distinguishable refusal — and
+    the scope check must run BEFORE any tree memory is read, for either."""
+    library_fake.patch(monkeypatch)
     monkeypatch.setattr(ab.crew_registry, "repos_in_scope",
                         lambda scope: frozenset({"in-scope-repo"}))
+    _seed_summary(sessions=[_session_row("s-0", product="in-scope-repo", has_worker_tree=True),
+                           _session_row("s-1", product="out-of-scope-repo", has_worker_tree=True)])
+    tree_calls = []
+
+    def _spy(session_id):
+        tree_calls.append(session_id)
+        return None
+
+    monkeypatch.setattr(ab, "_find_session_tree", _spy)
+
     unknown = ab.session_nodes("nope", frozenset({"x"}), False)
     out_of_scope = ab.session_nodes("s-1", frozenset({"x"}), False)
     assert unknown is None
     assert out_of_scope is None
+    assert tree_calls == []  # no tree memory walked, and so no tree blob requested, for either
+
     in_scope = ab.session_nodes("s-0", frozenset({"x"}), False)
     assert in_scope is not None
 
@@ -324,14 +400,13 @@ setTimeout(() => console.log(JSON.stringify({ html: inner.innerHTML })), 20);
 
 def test_build_seeds_an_empty_fallback_not_real_data(tmp_path, monkeypatch):
     """activity.html is served to ANY viewer's failed render, scoped or not
-    (E19·4, issue_01M35K5JQ7Z7MHYZGWRSB5F85M): a snapshot naming a real
-    session would leak to a scoped viewer."""
-    snap = _big_snapshot(sessions=1, nodes_each=0)
-    snap["sessions"][0]["product"] = "REAL-REPO"
-    snap["sessions"][0]["label"] = "REAL-SESSION-LABEL"
-    f = tmp_path / "sessions.json"
-    f.write_text(json.dumps(snap))
-    monkeypatch.setattr(ab, "ACTIVITY_FILE", f)
+    (E19·4, issue_01M35K5JQ7Z7MHYZGWRSB5F85M): the static fallback must never
+    carry a real session, so `build()` must not read the Library at all —
+    unlike `live_html`, it writes the deliberately-empty shape every time."""
+    def _fail(**kwargs):
+        raise AssertionError("build() must not read the Library")
+
+    monkeypatch.setattr(ab.library_client, "list_signals", _fail)
     out = tmp_path / "out"
     import paths
     monkeypatch.setattr(paths, "STATE_ROOT", out)

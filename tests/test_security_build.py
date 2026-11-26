@@ -6,6 +6,9 @@ highest-risk-first ordering, the empty state, and that the honest caveats (no po
 threshold yet; escaped-to-prod not wired, surfaced as an `awaiting_state` panel rather
 than footnote prose) are actually on the page.
 """
+import json
+
+import library_fake
 import orient_time
 import security_build as sb
 
@@ -210,6 +213,65 @@ def test_scoped_viewer_with_no_in_scope_repo_data_gets_a_scoped_empty_state(monk
     html = sb.render(_report(), frozenset({"some-project"}), False)
     assert "No security-scorecard data yet for a project in your scope" in html
     assert "\">alpha<" not in html and "\">beta<" not in html
+
+
+# --- CQ-183: /security reads the newest security-report memory from the
+# Archives, not agent-runs/scorecard/security-report.json ------------------
+
+
+def _seed_report(monkeypatch, data, *, id="sig_sec_report"):
+    library_fake.patch(monkeypatch)
+    library_fake.seed_signal(
+        id=id, source="security-scorecard", kind=sb.MEMORY_KIND,
+        actor="security-scorecard", ingested_by="bosun-agent", product="platform",
+        privacy_class="internal", content=json.dumps(data))
+
+
+def test_load_reads_the_newest_security_report_memory(monkeypatch):
+    """/security renders the same figures from a seeded Library report as it
+    used to from the file (CQ-183)."""
+    _seed_report(monkeypatch, _report())
+    data = sb.load()
+    assert data["overall"]["prs_reviewed"] == 133
+    html = sb.render(data)
+    assert "Blocking / KLOC" in html
+
+
+def test_load_with_no_report_recorded_returns_the_empty_default(monkeypatch):
+    library_fake.patch(monkeypatch)
+    data = sb.load()
+    assert data == {"generated_at": "", "window_days": None,
+                    "overall": {}, "by_model": {}, "by_repo": {}}
+
+
+def test_live_html_renders_unavailable_on_a_library_outage(monkeypatch):
+    """A Library outage renders the distinct "unavailable" page rather than
+    the empty state, which would read as the harvester never having run."""
+    import urllib.error
+
+    def _raise(**kwargs):
+        raise urllib.error.URLError("connection refused")
+
+    monkeypatch.setattr(sb.library_client, "list_signals", _raise)
+    html = sb.live_html()
+    assert "unavailable" in html.lower()
+    assert "has not run" not in html
+    assert 'class="statcard"' not in html
+
+
+def test_overview_card_shows_an_error_on_a_library_outage(monkeypatch):
+    """`load` now raises on an outage, and /overview's card calls it."""
+    import urllib.error
+
+    import overview_build
+
+    def _raise(**kwargs):
+        raise urllib.error.URLError("connection refused")
+
+    monkeypatch.setattr(sb.library_client, "list_signals", _raise)
+    html = overview_build._safe_section(
+        overview_build._security_section, "Security", frozenset(), True)
+    assert "Could not load Security data." in html
 
 
 # --- main: the static fallback must never carry real security data --------

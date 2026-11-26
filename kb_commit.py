@@ -56,16 +56,38 @@ was "direct commit for full-tier humans, not branch-and-PR".
 
 `_TIMEOUT_S` now also covers agentctl's JWKS fetch, which agentctl caps at 5 s
 and usually answers from its local key cache.
+
+**A second path, taken only when `ORIENT_KB_DOCUMENT_SOCKET` names a socket**
+(read at call time, in `_service_socket`). Then `read_document` and
+`commit_document` call the Bosun's `kb-document-api` directly over that Unix
+socket — HTTP/1.0, one request per connection — instead of running `agentctl`
+in-process (platform/contracts/kb-document-api; CQ·195). This is the shape
+Orient's server moves to once it stops running as the operator's account: the
+Access assertion never leaves this process, and the write instead carries a
+statement signed with a P-256 key read from `paths.CONFIG_ROOT /
+"kb-statement-key.pem"` (platform/contracts/library-protocol §2.2), made once
+by a person with `bin/orient-make-statement-key` — never by this process, and
+never by any server code path. With the variable unset or empty, every line
+of the `agentctl` path above runs exactly as it does today.
 """
 from __future__ import annotations
 
+import base64
+import datetime as dt
+import hashlib
+import http.client
 import json
 import os
 import re
+import socket
 import subprocess
 import tempfile
+import urllib.parse
 from pathlib import Path
 from typing import NamedTuple
+
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 
 import paths
 from logutil import clean_log_field
@@ -143,7 +165,16 @@ class CommitAuthExpired(CommitError):
 class CommitFailed(CommitError):
     """`agentctl` could not be run, or exited nonzero for a reason not named
     by the more specific exceptions above — missing binary, a timeout, a git
-    failure, an exit code this module has no name for."""
+    failure, an exit code this module has no name for. Also covers the
+    service path's own transport failures and unnamed refusal kinds."""
+
+
+class CommitUnavailable(CommitError):
+    """The service path (`ORIENT_KB_DOCUMENT_SOCKET` set) has no signing key
+    at `paths.CONFIG_ROOT / "kb-statement-key.pem"`. Raised before any call
+    to the service — a save cannot be proven without a key, and the server
+    never generates one (`bin/orient-make-statement-key` does, run once by a
+    person). `kb_write_api.save_document` answers 503."""
 
 
 def _subprocess_env() -> dict[str, str]:
@@ -168,6 +199,213 @@ def _sanitize(text: str) -> str:
     if len(cleaned) > _STDERR_LIMIT:
         cleaned = cleaned[:_STDERR_LIMIT] + "…"
     return cleaned
+
+
+# --- the service path (platform/contracts/kb-document-api) ------------------
+#
+# Selected only by `ORIENT_KB_DOCUMENT_SOCKET`, read fresh on every call —
+# nothing else switches between this and the `agentctl` path below.
+
+_SERVICE_SOCKET_ENV = "ORIENT_KB_DOCUMENT_SOCKET"
+
+# One deadline for both the read and the write route, covering connect and
+# the full response. The contract names this value; it is not a local tuning
+# knob.
+_SERVICE_DEADLINE_S = 200
+
+_STATEMENT_KEY_NAME = "kb-statement-key.pem"
+
+# platform/contracts/library-protocol §2.2, line 1 of the signed envelope.
+_STATEMENT_ENVELOPE_PREFIX = "convivy-orient-statement/1"
+
+
+def _service_socket() -> str | None:
+    return os.environ.get(_SERVICE_SOCKET_ENV) or None
+
+
+class _ServiceTransportError(Exception):
+    """No usable JSON response came back at all: the connection could not be
+    made, it timed out, it was reset, or the body did not decode as UTF-8
+    JSON. Distinct from a refusal, which is a well-formed `{"ok": false,
+    ...}` response and is this module's to interpret, not transport's."""
+
+
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    """`http.client.HTTPConnection` that connects over `AF_UNIX` and speaks
+    HTTP/1.0 — one request per connection, as the contract requires."""
+
+    def __init__(self, socket_path: str, timeout: float):
+        super().__init__("localhost", timeout=timeout)
+        self._socket_path = socket_path
+        self._http_vsn = 10
+        self._http_vsn_str = "HTTP/1.0"
+
+    def connect(self) -> None:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        sock.connect(self._socket_path)
+        self.sock = sock
+
+
+def _service_request(socket_path: str, method: str, target: str,
+                     payload: dict | None = None) -> dict:
+    """One HTTP/1.0 request over the kb-document-api socket, parsed as JSON.
+
+    Raises `_ServiceTransportError` for anything short of a decodable JSON
+    response. A decoded `{"ok": ...}` object, success or refusal alike, is
+    returned for the caller to interpret — this function does not look at
+    `ok` itself."""
+    conn = _UnixHTTPConnection(socket_path, timeout=_SERVICE_DEADLINE_S)
+    body = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {"Content-Type": "application/json"} if body is not None else {}
+    try:
+        conn.request(method, target, body=body, headers=headers)
+        raw = conn.getresponse().read()
+    except (OSError, http.client.HTTPException) as e:
+        raise _ServiceTransportError(str(e)) from e
+    finally:
+        conn.close()
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as e:
+        raise _ServiceTransportError("the service's response body did not decode "
+                                     "as UTF-8 JSON") from e
+
+
+class _ServiceDocument(NamedTuple):
+    """A document as the service's `GET /documents` answered it, including
+    `source_ref` — the canonical path `commit_document` signs over, which
+    `StoredDocument` (the `read_document` return shape, shared with the
+    `agentctl` path) has no room for."""
+    content: str
+    content_sha: str
+    source_ref: str
+
+
+def _service_refusal(payload: dict) -> tuple[str, str]:
+    """A refusal's `kind`, the only field a caller may switch on, and its
+    `message`, cleaned for a log line or the browser."""
+    error = payload["error"]
+    return error["kind"], _sanitize(error["message"])
+
+
+def _service_get(socket_path: str, doc_id: str) -> _ServiceDocument:
+    """`GET /documents?id=<doc_id>`. Raises `CommitLeaseConflict` for a
+    `leased` refusal, `CommitFailed` for every other refusal or transport
+    failure — the same split `read_document` promises its own callers."""
+    target = "/documents?id=" + urllib.parse.quote(doc_id, safe="")
+    try:
+        payload = _service_request(socket_path, "GET", target)
+    except _ServiceTransportError as e:
+        raise CommitFailed(_sanitize(str(e))) from e
+    if payload["ok"]:
+        result = payload["result"]
+        return _ServiceDocument(content=result["content"], content_sha=result["content_sha"],
+                                source_ref=result["source_ref"])
+    kind, message = _service_refusal(payload)
+    if kind == "leased":
+        raise CommitLeaseConflict(message)
+    raise CommitFailed(message)
+
+
+def _sign_statement(key_path: Path, *, actor: str, source_ref: str, base_sha: str,
+                    content_sha: str) -> dict:
+    """The signed statement object for `person_statement`
+    (platform/contracts/library-protocol §2.2): `person` is the verified
+    Access identity, lowercased; the signed bytes are the exact envelope the
+    contract defines, ECDSA P-256 over SHA-256, DER-encoded, carried as
+    standard base64."""
+    person = actor.lower()
+    if any(c in person for c in "\n\r") or any(c in source_ref for c in "\n\r"):
+        # The contract requires this check before the envelope is built: a
+        # newline in either field would let the signed text be read back as
+        # more lines than it has.
+        raise CommitRejected("the person or document reference contains a "
+                             "forbidden control character")
+    signed_at = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    envelope = (
+        f"{_STATEMENT_ENVELOPE_PREFIX}\n"
+        f"person:{person}\n"
+        f"document:{source_ref}\n"
+        f"base-sha:{base_sha}\n"
+        f"content-sha256:{content_sha}\n"
+        f"signed-at:{signed_at}\n"
+    ).encode("utf-8")
+    private_key = serialization.load_pem_private_key(key_path.read_bytes(), password=None)
+    signature = private_key.sign(envelope, ec.ECDSA(hashes.SHA256()))
+    return {"proof": "orient-statement", "person": person, "signed_at": signed_at,
+            "signature": base64.b64encode(signature).decode("ascii")}
+
+
+def _service_resolve_unknown_outcome(socket_path: str, doc_id: str, *,
+                                     sent_sha: str, base_sha: str) -> None:
+    """The POST's outcome is unknown — a transport failure, or the service's
+    own `push_race` — so read the document again rather than retry the write,
+    which Decision 2 forbids. `content_sha == sent_sha` means it landed;
+    differing from `base_sha` too means something else landed meanwhile;
+    equal to `base_sha` means nothing landed. A failed re-read leaves the
+    outcome genuinely unknown."""
+    try:
+        doc = _service_get(socket_path, doc_id)
+    except CommitError:
+        raise CommitFailed("the save's outcome could not be confirmed after a transport "
+                           "failure; it may or may not have been written") from None
+    if doc.content_sha == sent_sha:
+        return
+    if doc.content_sha != base_sha:
+        raise CommitStale("origin/main moved since checkout; re-open the document and "
+                          "retry")
+    raise CommitFailed("the save could not be confirmed, and nothing was written")
+
+
+def _service_read_document(socket_path: str, doc_id: str) -> StoredDocument:
+    doc = _service_get(socket_path, doc_id)
+    return StoredDocument(content=doc.content, content_sha=doc.content_sha)
+
+
+def _service_commit_document(socket_path: str, doc_id: str, *, body: str, actor: str,
+                             holder: str, base_sha: str) -> None:
+    key_path = paths.CONFIG_ROOT / _STATEMENT_KEY_NAME
+    if not key_path.is_file():
+        raise CommitUnavailable("saving is unavailable on this server; nothing was changed")
+
+    doc = _service_get(socket_path, doc_id)
+
+    # Same trailing-newline rule as `agentctl kb apply`'s own normalisation.
+    content = body if body.endswith("\n") else body + "\n"
+    sent_sha = hashlib.sha256(content.encode("utf-8")).hexdigest()
+    statement = _sign_statement(key_path, actor=actor, source_ref=doc.source_ref,
+                                base_sha=base_sha, content_sha=sent_sha)
+
+    write_payload = {
+        "id": doc_id,
+        "content": content,
+        "base_sha": base_sha,
+        "holder": holder,
+        "message": f"Edited in the Orient KB editor by {actor}.",
+        "person_statement": json.dumps(statement),
+    }
+    try:
+        payload = _service_request(socket_path, "POST", "/documents/write", write_payload)
+    except _ServiceTransportError:
+        return _service_resolve_unknown_outcome(socket_path, doc_id,
+                                                sent_sha=sent_sha, base_sha=base_sha)
+
+    if payload["ok"]:
+        return
+    kind, message = _service_refusal(payload)
+    if kind == "push_race":
+        return _service_resolve_unknown_outcome(socket_path, doc_id,
+                                                sent_sha=sent_sha, base_sha=base_sha)
+    if kind == "stale":
+        raise CommitStale(message)
+    if kind == "leased":
+        raise CommitLeaseConflict(message)
+    if kind in ("policy_refused", "invalid", "admission_refused"):
+        raise CommitRejected(message)
+    if kind == "unauthenticated":
+        raise CommitAuthExpired(message)
+    raise CommitFailed(message)  # "failed", "unavailable", and any unknown kind
 
 
 def _run(agentctl: str, args: list[str], *,
@@ -283,7 +521,14 @@ def read_document(doc_id: str, *, holder: str) -> StoredDocument:
     could not fetch origin/main as well as when the file is missing**, so an
     exit code alone would hand the editor an empty document. Both raise
     `CommitFailed` here: an editor opened on nothing submits nothing, and the
-    member would learn that only at save time."""
+    member would learn that only at save time.
+
+    **With `ORIENT_KB_DOCUMENT_SOCKET` set**, this instead calls the
+    service's `GET /documents` and takes no lease at all — see the module
+    docstring."""
+    socket_path = _service_socket()
+    if socket_path:
+        return _service_read_document(socket_path, doc_id)
     agentctl = paths.resolve_tool(_AGENTCTL_NAME) or _AGENTCTL_NAME
     checkout = _checkout(agentctl, doc_id, holder)
     try:
@@ -349,11 +594,21 @@ def commit_document(doc_id: str, *, body: str, actor: str, holder: str,
 
     `doc_id` reaches agentctl only after `--`, in both calls: it is
     Library-controlled state this service does not govern, so nothing here
-    should depend on no id in the corpus ever starting with `-`."""
+    should depend on no id in the corpus ever starting with `-`.
+
+    **With `ORIENT_KB_DOCUMENT_SOCKET` set**, this instead signs a statement
+    and calls the service's `POST /documents/write` — see the module
+    docstring. `assertion` is not used on that path: no request to the
+    service may carry it."""
     if not is_content_sha(base_sha):
         # Callers validate first (`save_document` answers 400). This is the
-        # last check before the value becomes an argv element.
+        # last check before the value becomes an argv element (`agentctl`
+        # path) or part of the signed statement (service path).
         raise CommitFailed("the save carries no valid base content-sha")
+    socket_path = _service_socket()
+    if socket_path:
+        return _service_commit_document(socket_path, doc_id, body=body, actor=actor,
+                                        holder=holder, base_sha=base_sha)
     # Resolved once and reused for every subprocess below (paths.resolve_tool's
     # own contract) — falls back to the bare name so a deployment where
     # agentctl resolves nowhere still fails the same way it always has

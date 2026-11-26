@@ -1569,8 +1569,12 @@ function inlineToMarkdown(node, inTableCell = false) {
     // A hard break has no one-line form ("  \n" is itself two physical
     // lines), and GFM gives a table cell no line-break syntax at all, so a
     // member's Shift-Enter inside a cell island serializes as a single
-    // space instead of the paragraph hard break.
-    return inTableCell ? ' ' : '  \n';
+    // space instead of the paragraph hard break. A soft break (render.js's
+    // md-softbreak marker) collapses to a space there too, for the same
+    // reason — a table row is one physical line, so neither break survives
+    // a cell.
+    if (inTableCell) return ' ';
+    return cls.includes('md-softbreak') ? '\n' : '  \n';
   }
 
   if (tag === 'a') {
@@ -1602,6 +1606,12 @@ function inlineToMarkdown(node, inTableCell = false) {
       if (dest == null) return inlinesToMarkdown(Array.from(node.childNodes), inTableCell);
       return linkToMarkdown(node, dest, node.getAttribute('data-dest-title'), inTableCell);
     }
+    // A classless span is transparent: a browser's contenteditable paste
+    // (from email, Google Docs or a web page) wraps styled text in a
+    // classless <span style="..."> with no Markdown meaning of its own, so
+    // this serializes its children and drops the style attribute, the way
+    // the <b>/<i> case above treats other browser paste output.
+    if (cls.trim() === '') return inlinesToMarkdown(Array.from(node.childNodes), inTableCell);
     throw new EditorError(`inlineToMarkdown: unrecognised span class "${cls}"`);
   }
 }

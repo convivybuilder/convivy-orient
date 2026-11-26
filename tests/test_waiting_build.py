@@ -90,7 +90,7 @@ def test_gather_never_calls_the_live_fetch(no_library, monkeypatch):
 def test_cleared_prs_counts_only_cleared_rows(monkeypatch):
     monkeypatch.setattr(W.merge_queue_build, "cached_open_prs",
                         lambda: [{"cleared": True}, {"cleared": False}, {"cleared": True}])
-    count, sub = W._cleared_prs()
+    count, sub = W._cleared_prs(whole_fleet=True)
     assert count == 2 and "CI green" in sub
 
 
@@ -624,3 +624,27 @@ def test_alerts_tile_passes_the_viewers_scope_to_alerts_build(monkeypatch):
     monkeypatch.setattr(W.alerts_build, "gather", record)
     W.gather(scope=frozenset({"alpha"}), whole_fleet=True)
     assert seen == [(frozenset({"alpha"}), True)]
+
+
+def test_cleared_prs_counts_only_a_scoped_viewers_own_repos(monkeypatch):
+    """The cache holds the whole fleet. A viewer scoped to one project must not
+    learn from this count that another project has pull requests waiting."""
+    monkeypatch.setattr(W.merge_queue_build, "cached_open_prs", lambda: [
+        {"repo": "alpha", "cleared": True},
+        {"repo": "alpha", "cleared": False},
+        {"repo": "beta", "cleared": True},
+        {"repo": "beta", "cleared": True},
+    ])
+    monkeypatch.setattr(W.crew_registry, "repos_in_scope",
+                        lambda scope: frozenset({"alpha"}) if scope == frozenset({"alpha"}) else frozenset())
+    assert W._cleared_prs(frozenset({"alpha"}), False)[0] == 1
+    assert W._cleared_prs(frozenset({"alpha"}), True)[0] == 3
+
+
+def test_gather_passes_the_viewers_scope_to_the_ready_to_merge_tile(monkeypatch):
+    monkeypatch.setattr(W.merge_queue_build, "cached_open_prs", lambda: [
+        {"repo": "alpha", "cleared": True}, {"repo": "beta", "cleared": True}])
+    monkeypatch.setattr(W.crew_registry, "repos_in_scope", lambda scope: frozenset({"alpha"}))
+    monkeypatch.setattr(W, "_active_alerts", lambda *a, **k: (0, ""))
+    tiles = W.gather(scope=frozenset({"alpha"}), whole_fleet=False)
+    assert next(t for t in tiles if t["label"] == "Ready to merge")["count"] == 1

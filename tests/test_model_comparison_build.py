@@ -224,12 +224,28 @@ def test_an_empty_result_renders_the_empty_state_not_a_crash(monkeypatch):
     assert "No finished runs" in html
 
 
-def test_a_library_failure_raises_rather_than_rendering_an_empty_queue(monkeypatch):
-    """Orient is a client of the Library and must not turn an outage into a
-    quiet "nothing ran" — the caller (server.py) decides what a raise
-    becomes; this module must never swallow it."""
+def test_a_library_outage_says_run_history_is_unavailable(monkeypatch):
+    """E23, CQ·155: when the finished-run read fails the way a Library read
+    fails, the page says the history is unavailable, shows no figure, and
+    never reads as a quiet "nothing ran"."""
+    import urllib.error
+
+    def down(since, until=None):
+        raise urllib.error.URLError("connection refused")
+
+    monkeypatch.setattr(library_client, "list_finished_runs", down)
+    html = mc.live_html(None, frozenset({"proj-a"}), False)
+    assert "Run history is unavailable: the Library could not be reached." in html
+    assert "No finished runs" not in html
+    assert "mc-group" not in html.split("</style>")[-1]
+
+
+def test_a_bug_in_the_read_still_raises(monkeypatch):
+    """Only `library_client.LIBRARY_READ_ERRORS` degrades to "unavailable";
+    any other exception is a bug and propagates for server.py's 500, so the
+    page never turns its own defect into a quiet "nothing ran"."""
     def boom(since, until=None):
-        raise RuntimeError("library unreachable")
+        raise RuntimeError("a bug, not an outage")
 
     monkeypatch.setattr(library_client, "list_finished_runs", boom)
     try:

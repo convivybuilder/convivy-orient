@@ -64,6 +64,9 @@ def _no_other_chart_house_or_crews_sources(monkeypatch):
                         lambda: lc.LiveRunsResult(runs=[], available=True, reason=None,
                                                   generated_at=None, stale_after_seconds=None,
                                                   count=0))
+    monkeypatch.setattr(cr.library_client, "list_live_sessions",
+                        lambda: lc.LiveSessionsResult(sessions=[], available=True,
+                                                      reason=None, generated_at=None))
 
 
 def _course(product):

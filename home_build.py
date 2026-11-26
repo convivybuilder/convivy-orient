@@ -11,7 +11,6 @@ static fallback files to site/home.full.html and site/home.contractor.html.
 """
 from __future__ import annotations
 
-import pathlib
 import re
 from datetime import date
 from html import escape
@@ -34,8 +33,6 @@ OUT = STATE_ROOT / "site"
 # Phase 5), the same default-deny rule build.py uses — a doc surfaces to a
 # contractor only if its audience opts in. No local blocklist to drift against.
 
-# Data paths (same sources used by the individual dashboard builders).
-_HEALTH_SNAPSHOT = pathlib.Path.home() / "Convivy" / "agent-runs" / "scorecard" / "health.json"
 # Nothing in this module reads this path any more (`_kb_doc_count`/`_recent_docs` read via
 # `library_client`'s reference readers, issue_01M1MFJA52QF2Q2K52MYJ65ZSX).
 # The human site shows team-audience documents and nothing else, the rule
@@ -392,13 +389,13 @@ def _full_body(viewer: str | None = None, scope: frozenset[str] = frozenset(),
     <p>Company and product docs, browsable and searchable.</p>
     <div class="qmeta"><span class="pill">{kb_docs}</span></div>
   </a>
-  <a class="qcard" href="/chart-house">
+  <a class="qcard" href="/projects">
     <span class="qarrow" aria-hidden="true">→</span>
     <div class="qicon" aria-hidden="true">🛠</div>
-    <h3>Chart House</h3>
-    <p>Every project at once — open work and a cost rollup — plus the issue
-       queue, the merge queue, and the roster.</p>
-    <div class="qmeta"><span class="pill">Issue queue</span></div>
+    <h3>Projects</h3>
+    <p>Every project at once — open work, pull requests and a cost rollup —
+       plus Crews, past runs, and the roster.</p>
+    <div class="qmeta"><span class="pill">Crews &amp; roster</span></div>
   </a>
   <a class="qcard" href="/alerts">
     <span class="qarrow" aria-hidden="true">→</span>

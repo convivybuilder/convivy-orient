@@ -8,6 +8,7 @@ from html import escape
 import pytest
 
 import library_client
+import library_fake
 import velocity_build as vb
 import waypoints
 from models import utcnow
@@ -48,9 +49,32 @@ def _entry(issue_id, state, title=None, resolved_at=None):
                                       resolved_at=resolved_at)
 
 
+def _seed_report(monkeypatch, data, *, id="sig_vel_report"):
+    """Register `data` as the newest `velocity-report` memory (CQ-183), and
+    clear the weekly-history blob cache so a prior test's cached rows don't
+    leak into this one."""
+    library_fake.patch(monkeypatch)
+    monkeypatch.setattr(vb, "_history_blob_cache", {})
+    library_fake.seed_signal(
+        id=id, source="velocity-report", kind=vb.MEMORY_KIND,
+        actor="velocity-report", ingested_by="bosun-agent", product="platform",
+        privacy_class="internal", content=json.dumps(data))
+
+
+def _seed_history_record(monkeypatch, record, *, id):
+    """Register one completed week's `velocity-history-record` memory
+    (CQ-183) — `library_fake.patch` must already have run (`_seed_report`
+    does this)."""
+    library_fake.seed_signal(
+        id=id, source="velocity-report", kind=vb.HISTORY_KIND,
+        actor="velocity-report", ingested_by="bosun-agent", product="platform",
+        privacy_class="internal", content=json.dumps(record))
+
+
 def _sample():
     return {
         "generated_at": "2026-06-15T20:00:00",
+        "index_window": 30,
         "bucket_order": ["Alpha", "Engineering-internal"],
         "notes": ["LOC is a weak signal.", "young-repo caveat here"],
         "alltime": {
@@ -80,10 +104,8 @@ def _sample():
     }
 
 
-def test_render_embeds_data_nav_asof_and_notes(tmp_path, monkeypatch):
-    p = tmp_path / "velocity.json"
-    p.write_text(json.dumps(_sample()))
-    monkeypatch.setattr(vb, "DATA_PATH", p)
+def test_render_embeds_data_nav_asof_and_notes(monkeypatch):
+    _seed_report(monkeypatch, _sample())
     html = vb.render(vb.load(), _ALL, True)
     # MST-labeled asof from generated_at (ARCH-171), window selector, nav link
     assert "MST" in html and 'data-w="7"' in html and 'data-w="90"' in html
@@ -96,14 +118,12 @@ def test_render_embeds_data_nav_asof_and_notes(tmp_path, monkeypatch):
     assert 'data-w="all"' in html and "alltime" in html and "loc_now" in html
 
 
-def test_nav_is_styled(tmp_path, monkeypatch):
+def test_nav_is_styled(monkeypatch):
     # After migrating to ds.nav_component, the old .topnav class is gone.
     # The Atelier nav renders class="atelier-nav" with aria-current="page"
     # on the Velocity sub-strip link, and ds tokens (e.g. --brand) replace
     # the old per-page --grad literal.
-    p = tmp_path / "velocity.json"
-    p.write_text(json.dumps(_sample()))
-    monkeypatch.setattr(vb, "DATA_PATH", p)
+    _seed_report(monkeypatch, _sample())
     html = vb.render(vb.load(), _ALL, True)
     assert 'class="atelier-nav"' in html          # ds nav rendered
     assert 'aria-current="page"' in html          # active link marked
@@ -111,12 +131,137 @@ def test_nav_is_styled(tmp_path, monkeypatch):
     assert "--brand" in html                       # ds token (not old --grad literal)
 
 
-def test_load_missing_file_is_safe(tmp_path, monkeypatch):
-    monkeypatch.setattr(vb, "DATA_PATH", tmp_path / "nope.json")
+def test_load_with_no_report_recorded_is_safe(monkeypatch):
+    library_fake.patch(monkeypatch)
+    monkeypatch.setattr(vb, "_history_blob_cache", {})
     data = vb.load()
     assert data["windows"] == {} and data["bucket_order"] == []
+    assert data["history"] == []  # no snapshot to derive a current-week row from either
     # render still produces a page (the JS shows an empty-state)
     assert "<html" in vb.render(data, _ALL, True)
+
+
+# --- CQ-183: the Archives, not agent-runs files, back load()/live_html() ---
+
+
+def test_load_reads_the_newest_velocity_report_memory(monkeypatch):
+    """/velocity renders the same figures from a seeded Library report as it
+    used to from the file (CQ-183)."""
+    _seed_report(monkeypatch, _sample())
+    data = vb.load()
+    assert data["bucket_order"] == ["Alpha", "Engineering-internal"]
+    assert data["windows"]["30"]["total"]["commits"] == 9
+
+
+def test_load_history_reads_completed_weeks_from_their_own_memories(monkeypatch):
+    """Each completed week is its own `velocity-history-record` memory,
+    parsed back as the history rows `render()` embeds."""
+    _seed_report(monkeypatch, _sample())
+    _seed_history_record(monkeypatch, {"week": "2026-06-01", "date": "2026-06-01",
+                                       "total": 40.0, "buckets": {"Alpha": 40.0},
+                                       "pr_stale": False}, id="sig_vh_2026-06-01")
+    _seed_history_record(monkeypatch, {"week": "2026-06-08", "date": "2026-06-08",
+                                       "total": 55.0, "buckets": {"Alpha": 55.0},
+                                       "pr_stale": False}, id="sig_vh_2026-06-08")
+    data = vb.load()
+    weeks = [r["week"] for r in data["history"]]
+    assert "2026-06-01" in weeks and "2026-06-08" in weeks
+
+
+def test_load_history_fetches_a_blob_only_for_a_week_not_already_cached(monkeypatch):
+    """A completed week's memory never changes once recorded, so a second
+    render must fetch no blob for a week the first render already read —
+    only `list_signals` runs again."""
+    _seed_report(monkeypatch, _sample())
+    _seed_history_record(monkeypatch, {"week": "2026-06-01", "date": "2026-06-01",
+                                       "total": 40.0, "buckets": {}, "pr_stale": False},
+                         id="sig_vh_2026-06-01")
+    calls = []
+    real_get_blob = library_client.get_signal_blob
+
+    def _counting_get_blob(signal_id, **kw):
+        calls.append(signal_id)
+        return real_get_blob(signal_id, **kw)
+
+    monkeypatch.setattr(library_client, "get_signal_blob", _counting_get_blob)
+
+    vb.load()
+    assert calls.count("sig_vh_2026-06-01") == 1
+
+    vb.load()  # second render — same cache, same process
+    assert calls.count("sig_vh_2026-06-01") == 1  # still exactly one fetch, ever
+
+
+def test_load_derives_the_current_week_row_from_the_snapshot_and_sorts_it_last(monkeypatch):
+    """The Archives omit the current, still-changing week; `load()` derives
+    it from the velocity-report snapshot's own `index_window` instead, and it
+    must sort after every completed week from its own memory."""
+    sample = _sample()
+    sample["generated_at"] = "2026-06-22T20:00:00"  # a Monday: 2026-06-22
+    sample["windows"]["30"]["total"]["velocity_index"] = {"score": 61.5}
+    sample["windows"]["30"]["buckets"]["Alpha"]["velocity_index"] = {"score": 70.0}
+    _seed_report(monkeypatch, sample)
+    _seed_history_record(monkeypatch, {"week": "2026-06-08", "date": "2026-06-08",
+                                       "total": 55.0, "buckets": {"Alpha": 55.0},
+                                       "pr_stale": False}, id="sig_vh_2026-06-08")
+
+    data = vb.load()
+    weeks = [r["week"] for r in data["history"]]
+    assert weeks == ["2026-06-08", "2026-06-22"]  # completed week first, current week last
+    current = data["history"][-1]
+    assert current["total"] == 61.5
+    assert current["buckets"]["Alpha"] == 70.0
+    assert current["pr_stale"] is False
+
+
+def test_a_scoped_viewer_reads_no_report_and_survives_a_report_outage(monkeypatch):
+    """A scoped viewer's page holds only waypoint pace, so the report read
+    must not run for them, and its outage must not replace their page."""
+    import urllib.error
+
+    def _raise(**kwargs):
+        raise urllib.error.URLError("connection refused")
+
+    monkeypatch.setattr(vb.library_client, "list_signals", _raise)
+    monkeypatch.setattr(vb, "_waypoints_section", lambda scope: "<p>waypoint pace</p>")
+    html = vb.live_html(frozenset({"alpha"}), False)
+    assert "waypoint pace" in html
+    assert "unavailable" not in html.lower()
+
+
+def test_current_week_row_keys_on_the_utc_date_as_the_publisher_does(monkeypatch):
+    """Sunday evening in Phoenix is already Monday in UTC. bin/velocity-report
+    keys its week on the UTC date, so a local-date key would land one week
+    early and overwrite that frozen week's row."""
+    import time
+
+    sample = _sample()
+    sample["generated_at"] = "2026-06-21T20:00:00"
+    monkeypatch.setenv("TZ", "America/Phoenix")
+    time.tzset()
+    try:
+        row = vb._current_week_row(sample)
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+    assert row["week"] == "2026-06-22"
+    assert row["date"] == "2026-06-22"
+
+
+def test_live_html_renders_unavailable_on_a_library_outage(monkeypatch):
+    """A Library outage reading the delivery-panel data renders the distinct
+    "unavailable" page rather than the empty-state, which would read as the
+    velocity-report having never run."""
+    import urllib.error
+
+    def _raise(**kwargs):
+        raise urllib.error.URLError("connection refused")
+
+    monkeypatch.setattr(vb.library_client, "list_signals", _raise)
+    html = vb.live_html(_ALL, True)
+    assert "unavailable" in html.lower()
+    assert "No velocity data yet" not in html
+    assert 'id="table"' not in html
 
 
 # --- freshness (owns the /velocity <-> /overview stalled agreement) ---------
@@ -300,15 +445,13 @@ console.log(JSON.stringify({ tableHtml: el('table').innerHTML }));
     assert "repo" not in ghost_row
 
 
-def test_render_puts_both_page_notes_ahead_of_the_producers_own(tmp_path, monkeypatch):
+def test_render_puts_both_page_notes_ahead_of_the_producers_own(monkeypatch):
     """The two page notes are module constants rather than producer data, so
     nothing else asserts they reach the page at all. They carry the only
     explanation a reader gets for the 2026-09-05 LOC step-change and for the
     Library bucket's identical 30/90-day figures, so a refactor that stopped
     prepending them would silently leave both anomalies unexplained."""
-    p = tmp_path / "velocity.json"
-    p.write_text(json.dumps(_sample()))
-    monkeypatch.setattr(vb, "DATA_PATH", p)
+    _seed_report(monkeypatch, _sample())
     html = vb.render(vb.load(), _ALL, True)
 
     assert "step down on 2026-09-05" in html
@@ -352,16 +495,14 @@ def test_waypoints_section_scopes_to_the_viewers_projects(monkeypatch):
     assert "alpha" in both and "beta" in both
 
 
-def test_render_hides_delivery_activity_from_a_scoped_viewer(tmp_path, monkeypatch):
+def test_render_hides_delivery_activity_from_a_scoped_viewer(monkeypatch):
     """The "Delivery activity" section's buckets (bosun/library/etc. crews,
     features with no project of their own) don't reconcile with a human
     viewer's project-slug scope at all, so it reaches only a viewer whose
     scope covers every registry project rather than being guessed at (see
     `render`'s own docstring). That viewer still sees it, bucket names
     included."""
-    p = tmp_path / "velocity.json"
-    p.write_text(json.dumps(_sample()))
-    monkeypatch.setattr(vb, "DATA_PATH", p)
+    _seed_report(monkeypatch, _sample())
 
     scoped = vb.render(vb.load(), frozenset({"alpha"}), False)
     assert "Delivery activity" not in scoped
@@ -376,11 +517,10 @@ def test_main_writes_an_empty_static_fallback_naming_no_project(tmp_path, monkey
     """server.py serves site/velocity.html to ANY viewer whose live render
     throws, before scope is known to this file at all — so the fallback
     `main()` writes must name no Course product or Delivery-activity bucket,
-    even though a real render might hold several."""
+    even though a real render might hold several. `main()` writes a fixed,
+    deliberately empty page and reads no report, so no Library seeding is
+    needed here at all."""
     monkeypatch.setattr(vb, "OUT", tmp_path)
-    p = tmp_path / "velocity.json"
-    p.write_text(json.dumps(_sample()))
-    monkeypatch.setattr(vb, "DATA_PATH", p)
 
     vb.main()
 
@@ -439,6 +579,7 @@ def test_waypoints_section_degrades_on_library_outage(monkeypatch):
 
 
 def test_render_puts_waypoints_headline_ahead_of_delivery_activity(monkeypatch):
+    _seed_report(monkeypatch, _sample())
     course = _course("course_1", "alpha", "Ship it", entries=[_entry("i1", "fixed")])
     monkeypatch.setattr(library_client, "list_courses", lambda **k: [course])
     monkeypatch.setattr(library_client, "get_course", lambda cid: course)
@@ -566,13 +707,11 @@ def test_weekly_pace_unresolved_passed_entries_counted_and_disclosed(monkeypatch
     assert "1 passed waypoint carries no resolved time" in html
 
 
-def test_old_prs_merged_headline_no_longer_drives_the_page_headline(tmp_path, monkeypatch):
-    """Plants the old behaviour (a velocity.json with a large prs_merged
+def test_old_prs_merged_headline_no_longer_drives_the_page_headline(monkeypatch):
+    """Plants the old behaviour (a velocity-report with a large prs_merged
     count) and confirms it no longer appears as the page's headline — only
     inside the secondary Delivery activity panel."""
-    p = tmp_path / "velocity.json"
-    p.write_text(json.dumps(_sample()))
-    monkeypatch.setattr(vb, "DATA_PATH", p)
+    _seed_report(monkeypatch, _sample())
     html = vb.render(vb.load(), _ALL, True)
     assert "<h1>Engineering velocity</h1>" in html
     assert "Waypoints passed" in html

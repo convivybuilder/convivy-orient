@@ -6,10 +6,15 @@
   <key>Label</key>
   <string>com.convivy.code-health</string>
 
-  <!-- Harvest per-repo code-health (gh + git + grep) → site/health.html. The
-       running orient server reads the file per request, so no restart. Fires at
-       07:45, after the scorecards (07:30/07:35) and dashboard (07:40). Heavier
-       than the others (gh across 7 repos) — kept off serve.sh to not slow restarts.
+  <!-- Harvest per-repo code-health (the Library's GitHub capture, CQ·180, +
+       local git + grep) → site/health.html. The running orient server reads
+       the file per request, so no restart. Fires at 07:45, after the
+       scorecards (07:30/07:35) and dashboard (07:40). Heavier than the others
+       (a Library read plus a git/grep pass per repo) — kept off serve.sh to
+       not slow restarts. Reads its Library credential the same way every
+       other job here does: from ~/.orient-control/library-token, under the
+       HOME this job's own EnvironmentVariables sets below — nothing
+       code-health-specific provisions it.
 
        Deploy-area cutover (ADR-0059, bin/install-orient): this used to exec
        the SYSTEM /opt/homebrew/bin/python3.11 against a checkout script — a

@@ -1,4 +1,4 @@
-"""bin/install-orient — the deploy-pin installer for Orient's five launchd
+"""bin/install-orient — the deploy-pin installer for Orient's launchd
 jobs (platform/decisions/0059).
 
 Every case here runs against a from-scratch fixture repository, never this
@@ -61,8 +61,6 @@ PLIST_NAMES = [
     "com.convivy.orient.plist",
     "com.convivy.orient-dashboard.plist",
     "com.convivy.code-health.plist",
-    "com.convivy.kb-observability.plist",
-    "com.convivy.orient-deploy-watch.plist",
 ]
 
 
@@ -178,7 +176,7 @@ def test_fresh_install_copies_code_builds_venv_and_records_commit(seed_repo, hom
     assert "deploy/convivy-orient/serve.sh" in plist.read_text()
 
 
-def test_all_six_plists_are_installed(seed_repo, home):
+def test_all_four_plists_are_installed(seed_repo, home):
     repo = seed_repo("v1")
     result = run_installer("--repo=" + str(repo), home=home)
     assert result.returncode == 0, result.stdout + result.stderr
@@ -248,9 +246,26 @@ def test_status_reports_the_deployed_commit_with_no_side_effects(seed_repo, home
     result = run_installer("--status", home=home)
     assert result.returncode == 0
     assert sha in result.stdout
+    assert "differs" not in result.stdout
 
     after = sorted(str(p) for p in deploy_dir.rglob("*"))
     assert before == after, "--status must not modify the deploy area"
+
+
+def test_status_names_a_live_plist_that_differs_and_shows_how(seed_repo, home):
+    """The `install succeeded but a live plist needs --force` signal sends the
+    reader to --status to learn which job file differs and how."""
+    repo = seed_repo("v1")
+    run_installer("--repo=" + str(repo), home=home)
+    live = home / "Library/LaunchAgents/com.convivy.code-health.plist"
+    live.write_text(live.read_text().replace("</dict>", "<!-- hand edit --></dict>"))
+
+    result = run_installer("--status", home=home)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "differs from its deployed template: com.convivy.code-health.plist" in result.stdout
+    assert "hand edit" in result.stdout
+    assert "com.convivy.orient.plist" not in result.stdout
 
 
 def test_status_before_any_install_fails_clearly(home):
@@ -403,7 +418,7 @@ def test_a_drifted_live_plist_is_not_clobbered_without_force(seed_repo, home):
     assert "not overwritten" in (result.stdout + result.stderr).lower()
     assert live_plist.read_text() == "<!-- hand-edited, not the template -->\n"
 
-    # the other four, undrifted, still install normally
+    # the other three, undrifted, still install normally
     assert (launch_agents / "com.convivy.orient-dashboard.plist").is_file()
 
 

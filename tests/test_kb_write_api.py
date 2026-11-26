@@ -566,6 +566,34 @@ def test_save_reports_each_commit_failure_as_its_own_outcome(client, monkeypatch
     assert checkin_calls == []  # nothing was written, so nothing is released
 
 
+def test_a_commit_unavailable_reports_503_with_no_detail_leaked(client, monkeypatch):
+    """`CommitUnavailable` (the service path with no signing key, CQ·195) is
+    its own case, separate from the parametrized table above: it carries a
+    fixed, server-chosen message rather than the exception's own text, so
+    there is no `detail` field to assert on here."""
+    monkeypatch.setattr(library_client, "get_reference_checkout",
+                        lambda doc_id: _checkout_row(holder="mem@example.com"))
+    monkeypatch.setattr(library_client, "get_reference_document",
+                        lambda doc_id, **k: _doc_stub())
+    monkeypatch.setattr(library_client, "check_reference_admission",
+                        lambda fm, *, owner: library_client.AdmissionResult(may_land=True, errors=[]))
+    checkin_calls = []
+    monkeypatch.setattr(library_client, "checkin_reference_document",
+                        lambda doc_id, *, holder: checkin_calls.append(1))
+
+    def raise_it(doc_id, *, body, actor, holder, base_sha, assertion):
+        raise kb_commit.CommitUnavailable("saving is unavailable on this server; "
+                                          "nothing was changed")
+
+    monkeypatch.setattr(kb_commit, "commit_document", raise_it)
+
+    r = client.post(f"/api/kb/documents/{DOC}/save", headers=_human("mem@example.com"),
+                    json={"content_sha": _OPEN_SHA, "body": _SOME_VALID_BODY})
+    assert r.status_code == 503
+    assert r.json() == {"error": "saving is unavailable on this server; nothing was changed"}
+    assert checkin_calls == []  # nothing was written, so nothing is released
+
+
 def test_an_expired_access_session_tells_the_human_to_reload(client, monkeypatch):
     """agentctl's exit 8 means it could not verify the assertion; the fix is a
     fresh one, which a reload of the site takes."""

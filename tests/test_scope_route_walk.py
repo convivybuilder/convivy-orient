@@ -288,8 +288,10 @@ def client(tmp_path, monkeypatch):
     # docstring names for bosun/agent-platform.
     registry = tmp_path / "projects.json"
     registry.write_text(json.dumps({
-        "alpha": {"crew": "alpha", "lifecycle": "active", "repos": [ALPHA_REPO]},
-        "beta": {"crew": "beta", "lifecycle": "active", "repos": [BETA_REPO]},
+        "alpha": {"crew": "alpha", "lifecycle": "active", "entity": "convivy",
+                  "repos": [ALPHA_REPO], "home_dir": f"<root>/{ALPHA_REPO}"},
+        "beta": {"crew": "beta", "lifecycle": "active", "entity": "convivy",
+                 "repos": [BETA_REPO], "home_dir": f"<root>/{BETA_REPO}"},
     }))
     monkeypatch.setenv("PROJECTS_JSON", str(registry))
 
@@ -313,7 +315,7 @@ def client(tmp_path, monkeypatch):
     # below passing vacuously once the default window rolls past it.
     _now = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
 
-    def _fake_finished_runs(since, until=None):
+    def _fake_finished_runs(since, until=None, *, repo=None):
         return [
             library_client.FinishedRun(
                 signal_id="res_alpha", product=ALPHA_SLUG, run="run-alpha",
@@ -338,55 +340,82 @@ def client(tmp_path, monkeypatch):
                         lambda: library_client.LiveRunsResult(
                             runs=[], available=True, reason=None, generated_at=None,
                             stale_after_seconds=None, count=0))
+    # One live session per project, so /crews' sessions section is walked
+    # with the second project's session present (CQ·89).
+    monkeypatch.setattr(library_client, "list_live_sessions",
+                        lambda: library_client.LiveSessionsResult(
+                            sessions=[
+                                library_client.LiveSessionRecord(
+                                    session=f"co-{slug}", crew=slug, state="working",
+                                    alive=True, progressing=True, last_event_age=5.0,
+                                    ctx_pct=10.0, agent_run_count=0,
+                                    working_on_text=f"working on {slug}",
+                                    working_on_age=5.0, working_on_stale=False)
+                                for slug in (ALPHA_SLUG, BETA_SLUG)],
+                            available=True, reason=None, generated_at=None))
     monkeypatch.setattr(chart_house_build, "_cost_rollup", lambda: {})
 
-    # project_build shells out to `gh`; stubbed per the same seam
-    # tests/test_project_build.py's own `_stub_fetch` uses.
+    # project_build reads the Library for PRs/bead/knowledge history;
+    # stubbed per the same seam tests/test_project_build.py's own
+    # `_stub_fetch` uses.
     monkeypatch.setattr(project_build, "_fetch", lambda name, force=False: {
-        "repo_exists": True, "open_prs": [], "merged_prs": [], "commits": [],
+        "repo_exists": True, "repos": (ALPHA_REPO,), "open_prs": [], "merged_prs": [],
         "bead": None, "bead_error": None, "kb_history": [], "kb_history_error": None,
     })
-    # /projects index (CQ·160) lists projects from known_projects() filtered by
-    # the viewer's scope — the fixture's alpha/beta repos are not in that set,
-    # so add them, the same way the per-project tests below do. Patches the
-    # function itself (not a cached attribute) so the override takes effect
-    # on every call, the same reason production reads it live (CQ-171).
-    _orig_known_projects = project_build.known_projects
-    monkeypatch.setattr(project_build, "known_projects",
-                        lambda: _orig_known_projects() | {ALPHA_REPO, BETA_REPO})
 
-    # dashboard_build.normalize() (/cost-performance) reads these jsonl
-    # ledgers from disk — one scratch scorecard row per project, each with
-    # its own repo so the per-repo filter has something to drop.
-    scorecard = tmp_path / "scorecard.jsonl"
-    scorecard.write_text("\n".join(json.dumps(r) for r in [
+    # dashboard_build.normalize() (/cost-performance) reads the local
+    # scorecard mirror (CQ·181) rather than a ledger on disk — one scratch
+    # scorecard row per project, each with its own repo so the per-repo
+    # filter has something to drop.
+    monkeypatch.setattr(dashboard_build.scorecard_mirror, "scorecard_rows", lambda: [
         {"run_id": "r-alpha", "date": "2026-01-01", "agent": "coder", "model": "claude-sonnet-5",
          "billing_source": "subscription", "repo": ALPHA_REPO, "cost_usd": 1.0,
          "pr_state": "MERGED", "merged": True, "pr_number": 1},
         {"run_id": "r-beta", "date": "2026-01-01", "agent": "coder", "model": "claude-sonnet-5",
          "billing_source": "subscription", "repo": BETA_REPO, "cost_usd": 2.0,
          "pr_state": "MERGED", "merged": True, "pr_number": 2},
-    ]) + "\n")
-    monkeypatch.setattr(dashboard_build, "SCORECARD", scorecard)
-    monkeypatch.setattr(dashboard_build, "JUDGE", tmp_path / "absent-judge.jsonl")
+    ])
+    monkeypatch.setattr(dashboard_build.scorecard_mirror, "judge_rows", lambda: [])
 
-    # activity_build (/activity) reads its own session snapshot from disk —
-    # one scratch session per project, keyed by repo (the field activity
-    # sessions carry — "the repo the session targeted", this page's own
-    # tooltip) the same way `crew_registry.repos_in_scope` resolves scope.
-    sessions_file = tmp_path / "sessions.json"
-    sessions_file.write_text(json.dumps({
-        "generated_at": "2026-01-01T00:00:00Z", "session_count": 2,
-        "sessions": [
-            {"session_id": "s-alpha", "product": ALPHA_REPO, "origin": "interactive",
-             "agent": "co", "label": "Alpha session", "total_usd": 1.0, "duration_s": 60,
-             "worker_count": 0, "started_at": "2026-01-01T00:00:00Z", "nodes": []},
-            {"session_id": "s-beta", "product": BETA_REPO, "origin": "interactive",
-             "agent": "co", "label": "Beta session", "total_usd": 1.0, "duration_s": 60,
-             "worker_count": 0, "started_at": "2026-01-01T00:00:00Z", "nodes": []},
-        ],
-    }))
-    monkeypatch.setattr(activity_build, "ACTIVITY_FILE", sessions_file)
+    # The same page's cost-per-outcome table reads its own Library memory
+    # (CQ·181). Each row's `product` is a display name, so the filter has to
+    # read `pr_url`.
+    monkeypatch.setattr(dashboard_build, "_load_outcomes", lambda: {
+        "generated_at": "2026-01-01T00:00:00Z", "window_days": 90, "outcome_count": 2,
+        "outcomes": [
+            {"pr_url": f"https://github.com/convivy/{ALPHA_REPO}/pull/1", "pr_number": 1,
+             "product": "Alpha Display", "agent": "coder", "model": "claude-sonnet-5",
+             "date": "2026-01-01T00:00:00Z", "chain_usd": 1.0, "node_usd": 1.0,
+             "node_run_id": "run-alpha"},
+            {"pr_url": f"https://github.com/convivy/{BETA_REPO}/pull/2", "pr_number": 2,
+             "product": "Second Display", "agent": "coder", "model": "claude-sonnet-5",
+             "date": "2026-01-01T00:00:00Z", "chain_usd": 2.0, "node_usd": 2.0,
+             "node_run_id": "run-second"},
+        ]})
+
+    # activity_build (/activity) reads its newest `activity-sessions-summary`
+    # memory from the Library (`library_fake.patch` above) — one scratch
+    # session per project, keyed by repo (the field activity sessions carry —
+    # "the repo the session targeted", this page's own tooltip) the same way
+    # `crew_registry.repos_in_scope` resolves scope.
+    library_fake.seed_signal(
+        id="sig_activity_summary", source="agent-activity-report",
+        kind=activity_build.SUMMARY_KIND, actor="agent-activity-report",
+        ingested_by="bosun-agent", product=activity_build.MEMORY_PRODUCT,
+        privacy_class="internal",
+        content=json.dumps({
+            "generated_at": "2026-01-01T00:00:00Z", "session_count": 2,
+            "sessions": [
+                {"session_id": "s-alpha", "product": ALPHA_REPO, "origin": "interactive",
+                 "agent": "co", "label": "Alpha session", "total_usd": 1.0, "duration_s": 60,
+                 "worker_count": 0, "started_at": "2026-01-01T00:00:00Z",
+                 "has_worker_tree": False},
+                {"session_id": "s-beta", "product": BETA_REPO, "origin": "interactive",
+                 "agent": "co", "label": "Beta session", "total_usd": 1.0, "duration_s": 60,
+                 "worker_count": 0, "started_at": "2026-01-01T00:00:00Z",
+                 "has_worker_tree": False},
+            ],
+        }))
 
     # merge_queue_build (/engineering/merge-queue) shells out to `gh`;
     # stubbed to the two in-scope/out-of-scope rows `_seed_two_projects`
@@ -521,6 +550,53 @@ def test_scoped_route_assertion_set_is_not_vacuous(client):
             f"viewer — the scoped assertion above would pass vacuously")
 
 
+def test_cost_performance_keeps_outcome_rows_by_the_repo_in_their_url(client):
+    """The route walk listed this page but seeded no outcomes file, so it
+    passed while the page embedded every project's pull requests (CQ·188).
+    The second project's row carries a display name that is no leak marker,
+    so only its URL and run id can show it reached the page."""
+    second_row = ("Second Display", "run-second", f"convivy/{BETA_REPO}/pull/2")
+
+    scoped = client.get("/cost-performance", headers={srv.EMAIL_HEADER: EMAIL}).text
+    assert "run-alpha" in scoped and '"outcome_count":1' in scoped
+    for marker in second_row:
+        assert marker not in scoped
+
+    whole_fleet_email = "admin@example.com"
+    library_fake.seed_person_scope(whole_fleet_email, WHOLE_FLEET_SCOPE)
+    fleet = client.get("/cost-performance", headers={srv.EMAIL_HEADER: whole_fleet_email}).text
+    assert "run-alpha" in fleet and '"outcome_count":2' in fleet
+    for marker in second_row:
+        assert marker in fleet
+
+
+def test_corrections_name_the_resolver_only_to_a_whole_fleet_viewer(client):
+    """A resolving actor can be named after a repo the viewer cannot see: an
+    item in selector's scope read "Fixed · agent-platform" (CQ·188)."""
+    library_fake.seed_issue(id="issue_alpha_done", product=ALPHA_SLUG, title="Alpha done",
+                            state="fixed", resolution="fixed",
+                            resolved_by="other-project-resolver", outcome_note="shipped")
+
+    scoped = client.get("/engineering/corrections", headers={srv.EMAIL_HEADER: EMAIL}).text
+    assert "Alpha done" in scoped and "shipped" in scoped
+    assert "other-project-resolver" not in scoped
+    detail = client.get("/engineering/issues/issue_alpha_done",
+                        headers={srv.EMAIL_HEADER: EMAIL}).text
+    assert "shipped" in detail and "other-project-resolver" not in detail
+
+    whole_fleet_email = "admin@example.com"
+    library_fake.seed_person_scope(whole_fleet_email, WHOLE_FLEET_SCOPE)
+    for path in ("/engineering/corrections", "/engineering/issues/issue_alpha_done"):
+        fleet = client.get(path, headers={srv.EMAIL_HEADER: whole_fleet_email}).text
+        assert "other-project-resolver" in fleet, path
+
+
+def test_activity_page_script_names_no_repo_path(client):
+    body = client.get("/activity", headers={srv.EMAIL_HEADER: EMAIL}).text
+    assert "VALID_EXIT_STATUSES" in body
+    assert "telemetry.py" not in body
+
+
 # --- ?product= on /engineering/changelog and /products/release-notes ------
 # (CQ·167, issue_01M5C9ZDJ14Y55B54XGM5RW5J6): the project page's link to each
 # fleet-wide page now actually filters, and an out-of-scope product must not
@@ -615,21 +691,21 @@ def test_a_reference_doc_inside_scope_renders(client):
     assert "alpha doc body" in r.text
 
 
-def test_a_project_page_outside_scope_answers_like_an_unknown_name(client, monkeypatch):
-    orig = project_build.known_projects
-    monkeypatch.setattr(project_build, "known_projects",
-                        lambda: orig() | {ALPHA_REPO, BETA_REPO})
+def test_a_project_page_outside_scope_answers_like_an_unknown_name(client):
+    """`BETA_REPO` resolves (it is one of unit "beta"'s own repos) but "beta"
+    itself is outside `SCOPE` — the same 404 an unknown name gets, by way of
+    a redirect target that itself refuses rather than a redirect at all."""
     unknown = client.get("/projects/not-a-real-project", headers={srv.EMAIL_HEADER: EMAIL})
     out_of_scope = client.get(f"/projects/{BETA_REPO}", headers={srv.EMAIL_HEADER: EMAIL})
     assert unknown.status_code == out_of_scope.status_code == 404
     assert unknown.text == out_of_scope.text
 
 
-def test_a_project_page_inside_scope_renders(client, monkeypatch):
-    orig = project_build.known_projects
-    monkeypatch.setattr(project_build, "known_projects",
-                        lambda: orig() | {ALPHA_REPO, BETA_REPO})
-    r = client.get(f"/projects/{ALPHA_REPO}", headers={srv.EMAIL_HEADER: EMAIL})
+def test_a_project_page_inside_scope_renders(client):
+    """`ALPHA_REPO` redirects to unit "alpha"'s own page, which the viewer's
+    scope covers."""
+    r = client.get(f"/projects/{ALPHA_REPO}", headers={srv.EMAIL_HEADER: EMAIL},
+                  follow_redirects=True)
     assert r.status_code == 200
     assert BETA_REPO not in r.text
 

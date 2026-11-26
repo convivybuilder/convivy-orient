@@ -53,7 +53,7 @@ Reads five sources:
   would otherwise look identical.
 - The open-PR queue, from `merge_queue_build.cached_open_prs()` — the
   read-only cache accessor, never the fetching `_fetch_open_prs()`, so this
-  page never shells out to `gh` on its own account; it rides whatever is
+  page never reads the Library on its own account; it rides whatever is
   already warm from a recent visit to /engineering/merge-queue or Home. Cold
   or absent, it returns `None`, which this page renders as "PR feed
   unavailable," not as an empty queue.
@@ -171,7 +171,7 @@ def _cost_for(name: str, rollup: dict) -> dict | None:
     """A project's cost row, summed across its own name plus every extra
     ledger name it's known to have reported under (`_cost_aliases`). None
     (not a zeroed row) when none of them appear in the rollup, so the page
-    can still say "no data" rather than a misleading "$0.00" for a project
+    can say "no runs" rather than a misleading "$0.00" for a project
     that simply had no runs this window."""
     total = {"cost_usd": 0.0, "runs": 0}
     found = False
@@ -196,7 +196,7 @@ def _log_swallowed(what: str, ex: BaseException) -> None:
 
     stderr rather than a logger because this repo has no logging setup on the
     render path; launchd captures it into the serve log, the same
-    guaranteed-visible local path `deploy_watch` uses.
+    guaranteed-visible local path every launchd job uses.
 
     Exception text is caller-influenced — a malformed id can shape a Library
     error message — so it goes through `logutil.clean_log_field`, the same
@@ -345,6 +345,18 @@ def _bead_ids() -> dict[str, str]:
             if d.kind == "bead"}
 
 
+def _project_href(product: str) -> str | None:
+    """The project page a Chart House row dives into: `/projects/<repo>`, where
+    the repo is the one the project's home directory names. None when the
+    project has no such repo or the registry cannot be read, and the row then
+    links its bead as before."""
+    try:
+        repo = crew_registry.home_repo(product)
+    except crew_registry.RegistryUnavailable:
+        return None
+    return f"/projects/{quote(repo, safe='')}" if repo else None
+
+
 def _bead_href(product: str, bead_ids: dict[str, str]) -> str | None:
     """The project's bead URL, or None if it has no bead on file — the caller
     renders that as an unlinked name with a visible reason, never as a link to
@@ -440,7 +452,7 @@ def _project_open_prs(product: str, open_prs: list[dict]) -> list[dict]:
 _GROUP_ORDER = ("blocked", "in-cycle", "draft", "cleared")
 _GROUP_DOT = {"blocked": "err", "in-cycle": "warn", "draft": "draft", "cleared": "ok"}
 _CI_LABEL = {"passing": "CI passing", "failing": "CI failing",
-             "pending": "CI pending", "none": "CI not run"}
+             "pending": "CI pending", "none": "CI unknown"}
 _CI_PRIORITY = {"failing": 0, "pending": 1, "none": 2, "passing": 3}
 
 
@@ -601,7 +613,12 @@ def _row_html(r: dict) -> str:
         attn = " attn-err row-anomaly"
 
     label = escape(r["label"])
-    if r["href"]:
+    project_href = r.get("project_href")
+    if project_href:
+        proj_html = f'<a class="name" href="{escape(project_href, quote=True)}">{label}</a>'
+        ver_extra = (f' &middot; <a href="{escape(r["href"], quote=True)}">bead</a>'
+                     if r["href"] else " &middot; no bead on file")
+    elif r["href"]:
         proj_html = f'<a class="name" href="{escape(r["href"], quote=True)}">{label}</a>'
         ver_extra = ""
     else:
@@ -615,9 +632,11 @@ def _row_html(r: dict) -> str:
         spend = (f'<span class="cost num">${cost["cost_usd"]:,.2f}</span>'
                  f'<span class="runs num">{cost["runs"]} run{"s" if cost["runs"] != 1 else ""}</span>')
     else:
-        spend = ('<a class="cost-na" href="#fn-cost" title="Attribution is broken upstream; '
-                 'see the note below.">no attributed cost&#8224;</a>'
-                 '<span class="runs">runs unknown</span>')
+        # No rollup row means no finished run named this project in the window.
+        # Never "$0.00": a run with an unknown cost still counts toward `runs`,
+        # so a zero figure would claim a cost the Library never recorded.
+        spend = (f'<span class="cost-na">no runs</span>'
+                 f'<span class="runs">in {WINDOW_DAYS} days</span>')
     anomaly = _anomaly_note(r) if r["chip_class"] == "chip-err" else ""
 
     # "awaits your sign-off" is a request for the operator's input, not just a status
@@ -672,12 +691,10 @@ def _signals_html(rows: list[dict]) -> str:
             lines.append(("err", f'<strong>{escape(r["label"])}</strong> ran '
                           f'{r["cost"]["runs"]} times for ${r["cost"]["cost_usd"]:,.2f}{combined} '
                           f'&mdash; with no approved plan.'))
-    no_cost = [r["label"] for r in rows if not r["cost"]]
-    if no_cost:
-        lines.append(("mut", "Cost attribution is broken upstream: "
-                      + escape(_join_and(no_cost))
-                      + ' show <a href="#fn-cost">no attributed cost</a>, which is not the same '
-                      'thing as zero.'))
+    no_runs = [r["label"] for r in rows if not r["cost"]]
+    if no_runs:
+        lines.append(("mut", escape(_join_and(no_runs))
+                      + f' had no finished runs in the last {WINDOW_DAYS} days.'))
     if not lines:
         return ""
     items = "".join(f'<p class="sig"><span class="sigdot {cls}"></span><span>{text}</span></p>'
@@ -856,15 +873,31 @@ _APPROVE_JS = r"""
 """
 
 
-def _footnote_html(rows: list[dict]) -> str:
-    no_cost = [r["label"] for r in rows if not r["cost"]]
+def _unattributed(rollup: dict) -> dict | None:
+    """The rollup's runs that name no project, summed, or None when there are
+    none. `cost_rollup_by_project` keys each run by `FinishedRun.product`, the
+    signal's own `product` field, so a run without one lands under `None` or
+    `""` and no Course row's `_cost_for` ever reads it."""
+    total = {"cost_usd": 0.0, "runs": 0}
+    for key in (None, ""):
+        row = rollup.get(key)
+        if row:
+            total["cost_usd"] += row["cost_usd"]
+            total["runs"] += row["runs"]
+    return total if total["runs"] else None
+
+
+def _footnote_html(unattributed: dict | None) -> str:
+    """`unattributed` is shown only to a whole-fleet viewer (the caller
+    passes None otherwise): a run naming no project falls in no one's scope,
+    so it is a fleet-wide figure under E19·3."""
     cost_fn = ""
-    if no_cost:
-        cost_fn = (f'<p id="fn-cost">&#8224; <strong>No attributed cost</strong> &mdash; cost '
-                   f'attribution is broken upstream (issue_01M15C50ESYBPTDWV5FHZZXVH5): most '
-                   f'ledger rows currently carry no product. {escape(_join_and(no_cost))} show '
-                   f'no figure here for that reason; a blank means the ledger cannot say, never '
-                   f'that nothing was spent.</p>')
+    if unattributed:
+        n = unattributed["runs"]
+        cost_fn = (f'<p id="fn-cost"><strong>Unattributed</strong> &mdash; '
+                   f'{n} finished run{"s" if n != 1 else ""} in the last {WINDOW_DAYS} days '
+                   f'(${unattributed["cost_usd"]:,.2f}) name no project, so no row above '
+                   f'counts {"them" if n != 1 else "it"}.</p>')
     return f'''<div class="foot">
     {cost_fn}
     <p>The PR ribbon reads the merge queue&rsquo;s feed. The open queue comes first
@@ -877,8 +910,9 @@ def _footnote_html(rows: list[dict]) -> str:
     trailing {WINDOW_DAYS} days. The course version counts approved revisions of the plan.
     Each track draws the Course at true scale &mdash; one cell per step &mdash; so a wide
     empty cell is a short, unspecified plan, not a rendering quirk. A project name links to
-    its bead, the document describing where it is going and what is missing; a project with
-    no bead on file renders unlinked, with the reason stated on the row.</p>
+    its page when it has a home repo, to its bead when it has only that, and to nothing when it
+    has neither. The bead is the document describing where a project is going and what is
+    missing, and a row with none on file says so.</p>
   </div>'''
 
 
@@ -891,6 +925,8 @@ def live_html(scope: frozenset[str] = issue_build._ALL_PRODUCTS) -> str:
     course_rows = [r for r in _course_rows() if issue_build._in_scope(r["product"], scope)]
     bead_ids = _bead_ids()
     rollup = _cost_rollup()
+    whole_fleet = "*" in scope or crew_registry.covers_every_project(scope)
+    unattributed = _unattributed(rollup) if whole_fleet else None
     open_prs = merge_queue_build.cached_open_prs()
     merge_counts = _merge_counts_by_repo()
 
@@ -903,6 +939,7 @@ def live_html(scope: frozenset[str] = issue_build._ALL_PRODUCTS) -> str:
             **r,
             "label": build.PROJECT_LABEL.get(r["product"], r["product"]),
             "href": _bead_href(r["product"], bead_ids),
+            "project_href": _project_href(r["product"]),
             "cost": cost,
             "chip_class": chip_class,
             "chip_label": chip_label,
@@ -948,7 +985,7 @@ def live_html(scope: frozenset[str] = issue_build._ALL_PRODUCTS) -> str:
       </div>
       {rows_html}
     </div></div>
-    {_footnote_html(rows)}
+    {_footnote_html(unattributed)}
   </div>
 </div>'''
     return ds.page_shell(title="Chart House",
@@ -1066,9 +1103,7 @@ text-decoration:none;}
 .ch .spend{text-align:right;}
 .ch .cost{display:block;font-family:var(--mono);font-size:.92rem;font-weight:600;color:var(--ink);}
 .ch .runs{display:block;margin-top:3px;font-family:var(--mono);font-size:.7rem;color:var(--ink-3);}
-.ch .cost-na{display:block;white-space:nowrap;font-family:var(--mono);font-size:.7rem;color:var(--ink-3);
-text-decoration:underline dotted;text-underline-offset:3px;}
-.ch a.cost-na:hover{color:var(--ink-2);}
+.ch .cost-na{display:block;white-space:nowrap;font-family:var(--mono);font-size:.7rem;color:var(--ink-3);}
 .ch .row-anomaly .cost{color:var(--err);font-size:1.05rem;}
 .ch .row-anomaly .runs{color:var(--err);font-weight:600;}
 .ch .anomaly-note{grid-column:1 / -1;margin:10px 0 0;padding-top:10px;

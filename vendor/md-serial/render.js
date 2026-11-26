@@ -228,8 +228,11 @@ function renderInline(node, opts = {}) {
       return node.content;
 
     case 'softbreak':
-      // A wrapped line in the source becomes a space in rendered HTML.
-      return ' ';
+      // A wrapped line in the source. Kept as its own <br> (not a literal
+      // space) so the DOM carries the line break through an edit —
+      // inlineToMarkdown (editor.js) reads this element's class to write it
+      // back as a soft break rather than flattening it to a space.
+      return el('br', { class: 'md-softbreak' }, [], node);
 
     case 'hardbreak':
       return el('br', {}, [], node);

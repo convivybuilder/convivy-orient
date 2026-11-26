@@ -51,6 +51,7 @@ import time
 from html import escape
 from urllib.parse import quote
 
+import crew_registry
 import library_client
 import model_catalog
 import design_system as ds
@@ -106,6 +107,15 @@ def _in_scope(product: str, scope: frozenset[str]) -> bool:
     every product — the Library's own answer for an administrator, never a
     flag this module branches on, matching kb_index._by_identity's rule."""
     return "*" in scope or product in scope
+
+
+def _resolver_html(item: library_client.IssueRecord, scope: frozenset[str]) -> str:
+    """Who resolved `item`, escaped, or "" for a viewer who is not whole-fleet.
+    The resolving actor can be named after a repo outside the viewer's scope:
+    an item in selector's scope read "Fixed · agent-platform"."""
+    if "*" in scope or crew_registry.covers_every_project(scope):
+        return escape(item.resolved_by or "?")
+    return ""
 
 
 def _ref_in_scope(item_id, scope: frozenset[str]) -> bool:
@@ -616,7 +626,8 @@ def _terminal_banner(item: library_client.IssueRecord,
     label = _RESOLUTION_LABELS.get(item.resolution or "", item.resolution or "?")
     cls = {"fixed": "done", "wontfix": "wontfix", "duplicate": "duplicate",
            "redirected": "redirected"}.get(item.resolution or "", "done")
-    bits = [escape(item.resolved_by or "?")]
+    resolver = _resolver_html(item, scope)
+    bits = [resolver] if resolver else []
     dupe_of = (item.refs or {}).get("duplicate_of") if isinstance(item.refs, dict) else None
     if dupe_of and _ref_in_scope(dupe_of, scope):
         # The original is a LINK now that an issue id resolves to a page. A
@@ -840,8 +851,9 @@ def _resolved_row(item: library_client.IssueRecord,
     dupe_of = (item.refs or {}).get("duplicate_of") if isinstance(item.refs, dict) else None
     dupe_bit = (f' · of <code>{escape(str(dupe_of))}</code>'
                 if dupe_of and _ref_in_scope(dupe_of, scope) else "")
-    sub = (f'<span class="verdict">{escape(label)}</span>{dupe_bit} · '
-           f'{escape(item.resolved_by or "?")} · {outcome}')
+    resolver = _resolver_html(item, scope)
+    resolver_bit = f'{resolver} · ' if resolver else ""
+    sub = f'<span class="verdict">{escape(label)}</span>{dupe_bit} · {resolver_bit}{outcome}'
     return f'''
     <div class="row">
       <div class="status {status_cls}">{icon}</div>

@@ -977,6 +977,55 @@ def test_list_signals_cap_above_max_page_still_pages(monkeypatch, token_env):
     assert len(requests_made) == 2
 
 
+def test_iter_signals_stops_requesting_once_the_caller_stops_consuming(monkeypatch, token_env):
+    """`activity_build.session_nodes`'s use case (issue_01M6DZKVJTMB9EDTQZYX284DDV):
+    walk a kind newest-first for one matching row and stop. Three pages exist;
+    the caller breaks after finding its match on the SECOND page, and the
+    third page (cursor "c2") must never be requested — `list_signals` would
+    page to completion first and ask for all three regardless of where the
+    match was."""
+    pages = {
+        None: [_signal_row(n) for n in range(3)],
+        "c1": [_signal_row(n) for n in range(3, 6)],
+        "c2": [_signal_row(n) for n in range(6, 9)],
+    }
+    nxt = {None: "c1", "c1": "c2", "c2": "c3"}
+    asked = []
+
+    def fake_urlopen(req, timeout=None):
+        cursor = _query(req.full_url).get("cursor")
+        asked.append(cursor)
+        rows = pages[cursor]
+        return _FakeResponse({"signals": rows, "count": len(rows), "truncated": True,
+                              "next_cursor": nxt[cursor]})
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    found = None
+    for sig in library_client.iter_signals(kind=["activity-session-tree"]):
+        if sig.id == "sig_0004":  # the second of six rows across the first two pages
+            found = sig
+            break
+
+    assert found is not None
+    assert asked == [None, "c1"]
+
+
+def test_iter_signals_stops_cleanly_when_nothing_matches_and_the_kind_is_exhausted(
+        monkeypatch, token_env):
+    """The mirror of the test above: when the caller never finds a match, the
+    generator still ends on its own once the kind's last page is read,
+    without re-reading anything past `truncated: False`."""
+    rows = [_signal_row(n) for n in range(2)]
+
+    def fake_urlopen(req, timeout=None):
+        return _FakeResponse({"signals": rows, "count": len(rows), "truncated": False,
+                              "next_cursor": None})
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    got = list(library_client.iter_signals(kind=["activity-session-tree"], product="platform"))
+    assert [r.id for r in got] == ["sig_0000", "sig_0001"]
+
+
 def test_list_signals_repeats_source_and_kind_and_carries_order(monkeypatch, token_env):
     seen = {}
 
@@ -1535,6 +1584,86 @@ def test_list_finished_runs_raises_on_a_library_outage(monkeypatch, token_env):
         library_client.list_finished_runs(dt.datetime(2026, 10, 1))
 
 
+def test_list_finished_runs_parses_the_cq153_fields_from_a_post_1107_record(
+        monkeypatch, token_env):
+    """crew, purpose, started_at, ended_at, duration_s and trial, added to
+    `meta` by the Bosun's agent-platform#1107."""
+    row = _resolution_row(0, produced_at="2026-10-15T10:00:00Z")
+    row["meta"]["crew"] = "vivy"
+    row["meta"]["purpose"] = "build"
+    row["meta"]["started_at"] = "2026-11-03T23:16:00Z"
+    row["meta"]["ended_at"] = "2026-11-03T23:19:25Z"
+    row["meta"]["duration_s"] = 205.0
+    row["meta"]["trial"] = "t1"
+
+    def fake_urlopen(req, timeout=None):
+        return _FakeResponse({"signals": [row], "count": 1, "offset": 0, "truncated": False})
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    got = library_client.list_finished_runs(dt.datetime(2026, 10, 1), until=dt.datetime(2026, 11, 4))[0]
+    assert got.crew == "vivy"
+    assert got.purpose == "build"
+    assert got.started_at == dt.datetime(2026, 11, 3, 23, 16, 0)
+    assert got.ended_at == dt.datetime(2026, 11, 3, 23, 19, 25)
+    assert got.duration_s == 205.0
+    assert got.trial == "t1"
+
+
+def test_list_finished_runs_a_pre_1107_record_leaves_the_new_fields_none(monkeypatch, token_env):
+    row = _resolution_row(0, produced_at="2026-10-15T10:00:00Z")
+
+    def fake_urlopen(req, timeout=None):
+        return _FakeResponse({"signals": [row], "count": 1, "offset": 0, "truncated": False})
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    got = library_client.list_finished_runs(dt.datetime(2026, 10, 1), until=dt.datetime(2026, 10, 16))[0]
+    assert got.crew is None
+    assert got.purpose is None
+    assert got.started_at is None
+    assert got.ended_at is None
+    assert got.duration_s is None
+    assert got.trial is None
+
+
+def test_list_finished_runs_duration_s_rejects_bool_and_non_numbers(monkeypatch, token_env):
+    row = _resolution_row(0, produced_at="2026-10-15T10:00:00Z")
+    row["meta"]["duration_s"] = True
+
+    def fake_urlopen(req, timeout=None):
+        return _FakeResponse({"signals": [row], "count": 1, "offset": 0, "truncated": False})
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    got = library_client.list_finished_runs(dt.datetime(2026, 10, 1), until=dt.datetime(2026, 10, 16))[0]
+    assert got.duration_s is None
+
+    row["meta"]["duration_s"] = "205"
+    got = library_client.list_finished_runs(dt.datetime(2026, 10, 1), until=dt.datetime(2026, 10, 16))[0]
+    assert got.duration_s is None
+
+
+def test_list_finished_runs_sends_repo_as_a_query_param(monkeypatch, token_env):
+    seen = {}
+
+    def fake_urlopen(req, timeout=None):
+        seen["params"] = urllib.parse.parse_qsl(urllib.parse.urlsplit(req.full_url).query)
+        return _FakeResponse({"signals": [], "count": 0, "offset": 0, "truncated": False})
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    library_client.list_finished_runs(dt.datetime(2026, 10, 1), repo="convivy-orient")
+    assert ("repo", "convivy-orient") in seen["params"]
+
+
+def test_list_finished_runs_repeats_repo_for_a_list(monkeypatch, token_env):
+    seen = {}
+
+    def _fake(path, params=None, **kw):
+        seen["params"] = params
+        return {"signals": [], "truncated": False}
+    monkeypatch.setattr(library_client, "_request", _fake)
+    library_client.list_finished_runs(dt.datetime(2026, 10, 1), repo=["library", "knowledge"])
+    assert seen["params"]["repo"] == ["library", "knowledge"]
+
+
 def test_cost_rollup_by_project_sums_usd_and_counts_every_run_including_unknown_cost():
     """A fixture where projects' costs differ (CQ·154's own DoD language),
     plus a run whose cost is unknown — it must still count toward `runs`
@@ -1823,6 +1952,48 @@ def test_get_signal_blob_requests_the_blob_route_under_each_credential(
     assert blob == text
     assert seen["url"].endswith("/signals/sig_0002/blob")
     assert seen["auth"] == "Bearer CLIENT-CRED"
+
+
+def test_latest_platform_report_reads_the_newest_signals_blob(token_env, monkeypatch):
+    """CQ-183: the shared read behind security_build/warrant_build/
+    velocity_build's `load()` — `GET /signals?kind=...&product=platform`
+    for the newest row, then its blob, parsed as JSON."""
+    calls = []
+
+    def fake_urlopen(req, timeout=None):
+        calls.append(req.full_url)
+        if "/blob" in req.full_url:
+            return _FakeResponse(json.dumps({"overall": {"prs_reviewed": 9}}).encode("utf-8"))
+        return _FakeResponse({"signals": [
+            {"id": "sig_1", "source": "security-scorecard", "stream": None,
+             "kind": "security-report", "actor": "security-scorecard",
+             "ingested_by": "bosun-agent", "product": "platform", "body": "",
+             "refs": {}, "meta": {}, "privacy_class": "internal",
+             "produced_at": None, "ingested_at": "2026-07-02T12:00:00Z"},
+        ], "count": 1, "total": 1, "offset": 0, "truncated": False})
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    data = library_client.latest_platform_report("security-report")
+    assert data == {"overall": {"prs_reviewed": 9}}
+    assert _query(calls[0])["kind"] == "security-report"
+    assert _query(calls[0])["product"] == "platform"
+    assert _query(calls[0])["limit"] == "1"
+    assert calls[1].endswith("/signals/sig_1/blob")
+
+
+def test_latest_platform_report_answers_none_with_nothing_recorded(token_env, monkeypatch):
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=None: _FakeResponse(
+        {"signals": [], "count": 0, "total": 0, "offset": 0, "truncated": False}))
+    assert library_client.latest_platform_report("security-report") is None
+
+
+def test_latest_platform_report_raises_on_a_library_failure(token_env, monkeypatch):
+    def _raise(req, timeout=None):
+        raise urllib.error.URLError("connection refused")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _raise)
+    with pytest.raises(urllib.error.URLError):
+        library_client.latest_platform_report("security-report")
 
 
 def test_list_signals_passes_human_reserved_through(both_creds, monkeypatch):
@@ -3793,73 +3964,95 @@ def _entry_row(n: int, *, product="alpha", usd=1.25, voided=False) -> dict:
             "voided_at": "2026-09-27T13:00:00Z" if voided else None}
 
 
-def test_list_ledger_entries_follows_every_page_and_carries_the_filter(monkeypatch, token_env):
-    """The route does no grouping, so a total over a short page set
-    under-reports silently. Two pages are served; the reader must ask for the
-    second at the first page's length and keep the product filter on both."""
-    pages = {0: [_entry_row(1), _entry_row(2)], 2: [_entry_row(3)]}
-    asked = []
-
+def _cursor_ledger_fake(ledger, asked, page_size=2):
+    """GET /ledger-entries at protocol 1.3, the way the Library serves it: a
+    `product` filter, `next_cursor` on every page and null on the last, and a
+    400 for a request carrying both `cursor` and `offset`."""
     def fake_urlopen(req, timeout=None):
         q = _query(req.full_url)
-        asked.append(q)
-        off = int(q["offset"])
-        rows = pages[off]
-        return _FakeResponse({"entries": rows, "count": len(rows), "total": 3,
-                              "offset": off, "truncated": off + len(rows) < 3})
-
-    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
-    entries = library_client.list_ledger_entries(product="alpha")
-    assert [e.id for e in entries] == ["le_0001", "le_0002", "le_0003"]
-    assert [q["offset"] for q in asked] == ["0", "2"]
-    assert all(q["product"] == "alpha" for q in asked)
-    assert all(q["limit"] == str(library_client.MAX_PAGE) for q in asked)
-
-
-def test_list_ledger_entries_reads_a_ledger_past_the_offset_cap(monkeypatch, token_env):
-    """The Library refuses an offset past MAX_OFFSET with 400 rather than
-    clamping it. On 2026-10-25 the live ledger passed 10,200 entries and the
-    Spending page failed on `offset=10200`. A ledger past the cap must be read
-    whole through date windows, each paged within the cap. The fake enforces
-    the cap and the `from`/`to` filter the way the route does, with the cap
-    shrunk so the test stays small."""
-    monkeypatch.setattr(library_client, "MAX_OFFSET", 4, raising=False)
-    monkeypatch.setattr(library_client, "MAX_PAGE", 2)
-    ledger = []
-    for n in range(1, 16):
-        row = _entry_row(n)
-        row["day"] = f"2026-10-{n:02d}"
-        row["at"] = f"2026-10-{n:02d}T12:00:00Z"
-        ledger.append(row)
-    ledger.append({**_entry_row(99, product="beta"), "day": "2026-10-03"})
-    ledger.sort(key=lambda r: r["at"], reverse=True)
-    asked = []
-
-    def fake_urlopen(req, timeout=None):
-        q = _query(req.full_url)
-        asked.append(q)
-        off, lim = int(q["offset"]), int(q["limit"])
-        if off > 4:
+        asked.append((q, req.get_header("Library-protocol")))
+        if "cursor" in q and "offset" in q:
             raise urllib.error.HTTPError(req.full_url, 400, "Bad Request", {}, io.BytesIO(
-                b'{"error":"offset may be at most 4"}'))
-        rows = [r for r in ledger
-                if q.get("from", "0000") <= r["day"] <= q.get("to", "9999")
-                and q.get("product", r["product"]) == r["product"]]
-        page = rows[off:off + lim]
+                b'{"error":"pass a cursor or an offset, not both"}'))
+        rows = [r for r in ledger if q.get("product", r["product"]) == r["product"]]
+        # An offset is honoured as the route honours it, so a reader that
+        # regresses to offset paging fails these tests rather than loops.
+        start = int(q["cursor"]) if "cursor" in q else int(q.get("offset", 0))
+        page = rows[start:start + page_size]
+        nxt = start + len(page)
         return _FakeResponse({"entries": page, "count": len(page), "total": len(rows),
-                              "offset": off, "truncated": off + len(page) < len(rows)})
+                              "offset": 0, "truncated": nxt < len(rows),
+                              "next_cursor": str(nxt) if nxt < len(rows) else None})
+    return fake_urlopen
+
+
+def test_list_ledger_entries_walks_the_cursor_and_keeps_the_filter(monkeypatch, token_env):
+    """The route does no grouping, so a total over a short page set
+    under-reports silently. Every page is read by passing back the previous
+    page's `next_cursor`, the product filter rides on every page, and every
+    request asks for protocol 1.3, where the cursor is served."""
+    ledger = [_entry_row(n, product="alpha" if n % 2 else "beta") for n in range(1, 12)]
+    asked = []
+    monkeypatch.setattr(urllib.request, "urlopen", _cursor_ledger_fake(ledger, asked))
+    entries = library_client.list_ledger_entries(product="alpha")
+    assert [e.id for e in entries] == [r["id"] for r in ledger if r["product"] == "alpha"]
+    assert [q.get("cursor") for q, _ in asked] == [None, "2", "4"]
+    assert all(q["product"] == "alpha" for q, _ in asked)
+    assert all(q["limit"] == str(library_client.MAX_PAGE) for q, _ in asked)
+    assert all(ver == "1.3" for _, ver in asked)
+
+
+def test_list_ledger_entries_never_sends_an_offset(monkeypatch, token_env):
+    """The Library refuses a cursor sent with an offset, and an offset walk
+    stops at its 10,000-row cap; on 2026-11-19 a ledger day of 10,404 entries
+    stopped the Spending page rendering (CQ·206)."""
+    ledger = [_entry_row(n) for n in range(1, 8)]
+    asked = []
+    monkeypatch.setattr(urllib.request, "urlopen", _cursor_ledger_fake(ledger, asked))
+    entries = library_client.list_ledger_entries()
+    assert len(entries) == len(ledger)
+    assert not any("offset" in q for q, _ in asked)
+
+
+def test_list_ledger_entries_stops_at_a_null_cursor(monkeypatch, token_env):
+    """A single page whose `next_cursor` is null ends the walk after one request."""
+    asked = []
+    monkeypatch.setattr(urllib.request, "urlopen",
+                        _cursor_ledger_fake([_entry_row(1)], asked, page_size=200))
+    assert [e.id for e in library_client.list_ledger_entries()] == ["le_0001"]
+    assert len(asked) == 1
+
+
+@pytest.mark.parametrize("cursor", [None, "", 7, ["a"]])
+def test_list_ledger_entries_refuses_a_truncated_page_with_no_usable_cursor(monkeypatch, token_env, cursor):
+    """A page that says more entries remain but serves no usable cursor, as
+    a Library from before the cursor route would, must not end the walk short:
+    the Spending page would total the first page as the whole ledger."""
+    asked = []
+
+    def fake_urlopen(req, timeout=None):
+        asked.append(_query(req.full_url))
+        return _FakeResponse({"entries": [_entry_row(1), _entry_row(2)], "count": 2, "total": 5,
+                              "offset": 0, "truncated": True, "next_cursor": cursor})
 
     monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
-    entries = library_client.list_ledger_entries(product="alpha")
-    alpha = [r for r in ledger if r["product"] == "alpha"]
-    assert sorted(e.id for e in entries) == sorted(r["id"] for r in alpha)
-    assert len(entries) == len(alpha)
-    assert all(q["product"] == "alpha" for q in asked)
-    # The unfiltered first read already counted the whole ledger, so no
-    # request re-asks for it as an all-days window.
-    assert not any(q.get("from") == "2000-01-01" and q.get("to") == "9999-12-31"
-                   for q in asked)
-    assert [e.day for e in entries] == sorted((e.day for e in entries), reverse=True)
+    with pytest.raises(RuntimeError, match="more entries remain after 2"):
+        library_client.list_ledger_entries()
+    assert len(asked) == 1
+
+
+def test_only_the_ledger_route_asks_for_protocol_1_3(monkeypatch, token_env):
+    """Every other request keeps the version this client is written against."""
+    seen = []
+
+    def fake_urlopen(req, timeout=None):
+        seen.append(req.get_header("Library-protocol"))
+        return _FakeResponse({"ledgers": [], "count": 0, "total": 0, "offset": 0,
+                              "truncated": False})
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    library_client.list_ledgers()
+    assert seen and all(v == str(library_client.PROTOCOL_VERSION) for v in seen)
 
 
 def test_a_ledger_entry_carries_its_void(monkeypatch, token_env):
@@ -4098,3 +4291,210 @@ def test_person_scope_raises_on_a_library_failure(both_creds, monkeypatch):
     monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
     with pytest.raises(urllib.error.HTTPError):
         library_client.person_scope("admin@example.com")
+
+
+def test_list_live_sessions_reads_the_contracts_nine_fields(monkeypatch):
+    raw = {"sessions": [{
+        "session": "co-library", "crew": "library", "state": "working", "alive": True,
+        "progressing": True, "last_event_age": 12.5, "ctx_pct": 40, "agent_run_count": 2,
+        "working_on": {"text": "building", "age": 3, "since": 1, "stale": False},
+        "cwd": "/should/not/matter"}],
+        "available": True, "reason": None, "generated_at": "2026-11-02T15:00:00Z"}
+    monkeypatch.setattr(library_client, "_request", lambda path, **k: raw)
+    got = library_client.list_live_sessions()
+    assert got.available is True
+    s = got.sessions[0]
+    assert (s.session, s.crew, s.state, s.alive, s.agent_run_count) == (
+        "co-library", "library", "working", True, 2)
+    assert s.working_on_text == "building"
+    assert not hasattr(s, "cwd")
+
+
+def test_list_live_sessions_passes_an_unavailable_register_through(monkeypatch):
+    monkeypatch.setattr(library_client, "_request", lambda path, **k: {
+        "sessions": [], "available": False, "reason": "no run register", "generated_at": None})
+    got = library_client.list_live_sessions()
+    assert got.available is False
+    assert got.reason == "no run register"
+    assert got.sessions == []
+
+
+def test_list_live_sessions_tolerates_a_malformed_row(monkeypatch):
+    monkeypatch.setattr(library_client, "_request", lambda path, **k: {
+        "sessions": [{"session": "co-x", "agent_run_count": True, "working_on": "text"}],
+        "available": True})
+    s = library_client.list_live_sessions().sessions[0]
+    assert s.agent_run_count == 0
+    assert s.working_on_text is None
+
+
+# --- CQ·180: GitHub read surface (pr-state, ci-workflow-runs, pr-merged-
+# counts, coverage) --------------------------------------------------------
+
+
+def _pr_state_raw(n: int, **kw) -> dict:
+    """A minimal-but-complete `GET /signals/pr-state` row — every key
+    `library_client._pr_state_row` reads."""
+    base = {
+        "repo": "convivy/alpha", "number": n, "title": f"pr {n}", "author": "u",
+        "draft": False, "head_sha": "abc123", "state": "OPEN",
+        "produced_at": "2026-11-02T00:00:00Z", "ingested_at": "2026-11-02T00:05:00Z",
+        "mergeable": "clean", "review_decision": None,
+        "created_at": "2026-11-01T00:00:00Z", "merged_at": None,
+        "ci_conclusion": "success", "ci_workflow": "ci.yml",
+        "ci_run_url": "https://github.com/convivy/alpha/actions/runs/1",
+        "ci_captured": True, "ci_last_captured_at": "2026-11-02T00:05:00Z",
+        "ci_capture_stale": False,
+    }
+    base.update(kw)
+    return base
+
+
+def test_list_pr_state_pages_past_the_max_page_clamp(monkeypatch, token_env):
+    total = 250
+    rows = [_pr_state_raw(n) for n in range(total)]
+    requests_made = []
+
+    def fake_urlopen(req, timeout=None):
+        requests_made.append(req)
+        params = _query(req.full_url)
+        offset, limit = int(params["offset"]), int(params["limit"])
+        assert limit <= library_client.MAX_PAGE
+        page = rows[offset:offset + limit]
+        return _FakeResponse({
+            "prs": page, "count": len(page), "total": total,
+            "offset": offset, "truncated": offset + len(page) < total,
+        })
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    got = library_client.list_pr_state(closed_within_days=0)
+    assert len(got) == total
+    assert {r.number for r in got} == set(range(total))
+    assert len(requests_made) == 2  # 250 rows at MAX_PAGE (200) each
+
+
+def test_list_pr_state_sends_repeatable_repo_and_closed_within_days(monkeypatch, token_env):
+    seen_urls = []
+
+    def fake_urlopen(req, timeout=None):
+        seen_urls.append(req.full_url)
+        return _FakeResponse({"prs": [], "count": 0, "total": 0,
+                              "offset": 0, "truncated": False})
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    library_client.list_pr_state(repo=["convivy/alpha", "convivy/beta"], closed_within_days=30)
+    # `_query` collapses a repeated param to its last value (plain dict()),
+    # so this reads the raw pairs instead to see both `repo` values survive
+    # `urlencode(doseq=True)`.
+    pairs = urllib.parse.parse_qsl(urllib.parse.urlsplit(seen_urls[0]).query)
+    repos = [v for k, v in pairs if k == "repo"]
+    assert repos == ["convivy/alpha", "convivy/beta"]
+    assert ("closed_within_days", "30") in pairs
+
+
+def test_list_pr_state_maps_mergeable_and_ci_fields(monkeypatch, token_env):
+    """`mergeable` carries REST's vocabulary through unchanged — "dirty" and
+    "blocked" are both real, distinct answers a caller (`merge_queue_build.
+    _classify`) has to tell apart, so this client must not normalize or
+    drop either."""
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=None: _FakeResponse(
+        {"prs": [
+            _pr_state_raw(1, mergeable="dirty"),
+            _pr_state_raw(2, mergeable="blocked"),
+            _pr_state_raw(3, mergeable=None),
+        ], "count": 3, "total": 3, "offset": 0, "truncated": False}))
+    got = {r.number: r for r in library_client.list_pr_state(closed_within_days=0)}
+    assert got[1].mergeable == "dirty"
+    assert got[2].mergeable == "blocked"
+    assert got[3].mergeable is None
+
+
+def test_list_pr_state_maps_the_additive_ci_capture_fields(monkeypatch, token_env):
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=None: _FakeResponse(
+        {"prs": [_pr_state_raw(1, ci_conclusion=None, ci_captured=True,
+                                    ci_capture_stale=True, ci_last_captured_at=None)],
+         "count": 1, "total": 1, "offset": 0, "truncated": False}))
+    row = library_client.list_pr_state(closed_within_days=0)[0]
+    assert row.ci_conclusion is None
+    assert row.ci_captured is True
+    assert row.ci_capture_stale is True
+    assert row.ci_last_captured_at is None
+
+
+def test_list_pr_state_raises_on_a_library_outage(monkeypatch, token_env):
+    def fake_urlopen(req, timeout=None):
+        raise urllib.error.URLError("connection refused")
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    with pytest.raises(library_client.LIBRARY_READ_ERRORS):
+        library_client.list_pr_state(closed_within_days=0)
+
+
+def test_list_ci_workflow_runs_maps_fields_and_sends_params(monkeypatch, token_env):
+    seen = {}
+
+    def fake_urlopen(req, timeout=None):
+        seen.update(_query(req.full_url))
+        return _FakeResponse({"runs": [{
+            "run_id": 42, "branch": "main", "head_sha": "abc123", "event": "push",
+            "status": "completed", "conclusion": "success",
+            "created_at": "2026-11-02T00:00:00Z", "updated_at": "2026-11-02T00:10:00Z",
+        }]})
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    got = library_client.list_ci_workflow_runs(repo=["convivy/alpha"], branch=["main"], count=20)
+    assert seen["count"] == "100" and seen["branch"] == "main"
+    assert len(got) == 1
+    assert got[0].run_id == 42 and got[0].conclusion == "success"
+
+
+def test_list_ci_workflow_runs_counts_runs_and_keeps_each_runs_newest_capture(monkeypatch, token_env):
+    """The route serves one row per capture, newest first, so a run seen queued
+    and then completed arrives twice. Rows taken as runs read a run's stale
+    capture as its result and cover fewer runs than the window asks for."""
+    def row(run_id, status, conclusion):
+        return {"run_id": run_id, "branch": "main", "head_sha": "abc", "event": "push",
+                "status": status, "conclusion": conclusion,
+                "created_at": "2026-11-02T00:00:00Z", "updated_at": "2026-11-02T00:10:00Z"}
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=None: _FakeResponse({"runs": [
+        row(3, "completed", "failure"), row(3, "queued", None),
+        row(2, "completed", "success"), row(2, "in_progress", None), row(2, "queued", None),
+        row(1, "completed", "success"),
+    ]}))
+    got = library_client.list_ci_workflow_runs(repo=["convivy/alpha"], count=2)
+    assert [(r.run_id, r.conclusion) for r in got] == [(3, "failure"), (2, "success")]
+
+
+def test_list_pr_merged_counts_maps_rows(monkeypatch, token_env):
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=None: _FakeResponse(
+        {"merged_counts": [{"repo": "convivy/alpha", "count": 63}]}))
+    got = library_client.list_pr_merged_counts(window_days=30)
+    assert got == [library_client.PrMergedCount(repo="convivy/alpha", count=63)]
+
+
+def test_list_coverage_maps_a_null_percent_with_a_reason(monkeypatch, token_env):
+    """`percent: None` with a `reason` is a real, distinct answer — not a
+    failure this client collapses to an empty list."""
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=None: _FakeResponse(
+        {"coverage": [{
+            "repo": "convivy/alpha", "percent": None, "source": None,
+            "workflow_run_id": None, "head_sha": None, "branch": None,
+            "artifact_created_at": None, "reason": "no qualifying artifact",
+        }]}))
+    got = library_client.list_coverage()
+    assert len(got) == 1
+    assert got[0].percent is None
+    assert got[0].reason == "no qualifying artifact"
+
+
+def test_list_coverage_maps_a_real_percent(monkeypatch, token_env):
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=None: _FakeResponse(
+        {"coverage": [{
+            "repo": "convivy/alpha", "percent": 92.69, "source": "totals.percent_covered",
+            "workflow_run_id": 5, "head_sha": "abc123", "branch": "main",
+            "artifact_created_at": "2026-11-02T00:00:00Z", "reason": None,
+        }]}))
+    got = library_client.list_coverage()
+    assert got[0].percent == 92.69
+    assert got[0].branch == "main"

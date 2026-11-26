@@ -108,6 +108,9 @@ BASE_URL = _resolve_base_url(os.environ.get("LIBRARY_BASE_URL", "http://127.0.0.
 # version this client is written against.
 PROTOCOL_HEADER = "Library-Protocol"
 PROTOCOL_VERSION = 1
+# The version at which GET /ledger-entries serves `next_cursor` (library PR
+# 392). Only `list_ledger_entries` asks for it.
+LEDGER_CURSOR_PROTOCOL = "1.3"
 
 # Loopback, so this is generous relative to the network round trip it is really
 # bounding — the failure mode a timeout exists to catch is a Library that hangs
@@ -118,10 +121,16 @@ TIMEOUT = 5.0
 # Library will ever hand back in one page.
 MAX_PAGE = 200
 
+# What a Library read raises when the Library does not answer usably: a refused
+# or dropped connection or an HTTP error status (`URLError`, `HTTPError` among
+# them), a timeout, a socket-level `OSError`, or a body that is not JSON.
+# `_request` re-raises each unchanged. A page that degrades to "unavailable"
+# catches exactly these, so a bug in its own code still raises (E23).
+LIBRARY_READ_ERRORS = (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError)
+
 # The Library's MAX_OFFSET: a list request past it is refused with 400 rather
-# than clamped. The ledger crossed it on 2026-10-25 and the Spending page
-# stopped rendering, so `list_ledger_entries` splits a larger ledger into date
-# windows that each page within it.
+# than clamped. A route with more rows than this is walked by cursor instead,
+# as `list_ledger_entries` walks the spend ledger.
 MAX_OFFSET = 10_000
 
 
@@ -295,7 +304,8 @@ def _iso(raw: str | None) -> dt.datetime | None:
 
 def _request(path: str, params: dict | None = None, *,
              human_reserved: bool = False, json_body: dict | None = None,
-             method: str | None = None, text: bool = False) -> dict | str:
+             method: str | None = None, text: bool = False,
+             protocol: str | None = None) -> dict | str:
     """One request against the Library. Raises on any failure rather than
     returning a default — see the module docstring.
 
@@ -321,6 +331,11 @@ def _request(path: str, params: dict | None = None, *,
     the one route that answers plain text (`GET /signals/{id}/blob`, a
     `PlainTextResponse` in the Library).
 
+    `protocol` overrides `PROTOCOL_VERSION` for one request, for a route that
+    serves a capability only at a later version (`list_ledger_entries`' cursor
+    at 1.3). Every other request keeps the version this client is written
+    against.
+
     **The credential check happens HERE rather than at an entry point somebody
     calls first**, for the reason the Library puts protocol negotiation in a
     middleware rather than on each route: the check a new read path can silently
@@ -330,7 +345,7 @@ def _request(path: str, params: dict | None = None, *,
     if not human_reserved:
         _verify_agent_credential()
     query = f"?{urllib.parse.urlencode(params, doseq=True)}" if params else ""
-    headers = {PROTOCOL_HEADER: str(PROTOCOL_VERSION),
+    headers = {PROTOCOL_HEADER: protocol or str(PROTOCOL_VERSION),
                "Authorization": f"Bearer {_credential(human_reserved)}"}
     data = None
     if json_body is not None:
@@ -927,9 +942,9 @@ def _strip_leading_stamp(body: str) -> str:
 @dataclass
 class LiveRunRecord:
     """One row of the Bosun's live in-memory run register, in the shape
-    `GET /runs` serves — a different store from the local
-    `~/Convivy/agent-runs/<date>/run-*/meta.json` files `crews_build` reads
-    for history: this is what is running RIGHT NOW, not what has run."""
+    `GET /runs` serves — a different store from the finished-run records
+    `list_finished_runs` reads for history (each a `model_resolution`
+    signal): this is what is running RIGHT NOW, not what has run."""
 
     run_id: str | None
     agent: str | None
@@ -986,6 +1001,125 @@ def list_live_runs() -> LiveRunsResult:
         generated_at=_iso(raw.get("generated_at")),
         stale_after_seconds=raw.get("stale_after_seconds"),
         count=raw.get("count", len(runs)))
+
+
+@dataclass
+class LiveSessionRecord:
+    """One row of the Library's `GET /sessions`, the nine fields of the
+    contract `agent-platform/contracts/run-register-api-sessions` and no
+    others. `crew` is a registered project slug, which the run register
+    resolves from the session's working directory by containment in a
+    project's home directory; it is the attribution this page uses
+    (`crews_build._sessions_by_repo`). `working_on_*` flatten the contract's
+    `working_on` object: the line the session wrote about itself with
+    `co-working-on`, served as written, so it is free text."""
+
+    session: str | None
+    crew: str | None
+    state: str | None
+    alive: bool | None
+    progressing: bool | None
+    last_event_age: float | None
+    ctx_pct: float | None
+    agent_run_count: int
+    working_on_text: str | None
+    working_on_age: float | None
+    working_on_stale: bool | None
+
+
+def _live_session_record(raw: dict) -> LiveSessionRecord:
+    wo = raw.get("working_on") if isinstance(raw.get("working_on"), dict) else {}
+    count = raw.get("agent_run_count")
+    return LiveSessionRecord(
+        session=raw.get("session"), crew=raw.get("crew"), state=raw.get("state"),
+        alive=raw.get("alive"), progressing=raw.get("progressing"),
+        last_event_age=raw.get("last_event_age"), ctx_pct=raw.get("ctx_pct"),
+        agent_run_count=count if isinstance(count, int) and not isinstance(count, bool) else 0,
+        working_on_text=wo.get("text") if isinstance(wo.get("text"), str) else None,
+        working_on_age=wo.get("age"), working_on_stale=wo.get("stale"))
+
+
+@dataclass
+class LiveSessionsResult:
+    """`GET /sessions`'s envelope. As with `LiveRunsResult`, `available:
+    False` is the Library reporting that its upstream, the run register, did
+    not answer, and `generated_at` may be `None` either way."""
+
+    sessions: list[LiveSessionRecord]
+    available: bool
+    reason: str | None
+    generated_at: dt.datetime | None
+
+
+def list_live_sessions() -> LiveSessionsResult:
+    """The Bosun's live crew sessions (`GET /sessions`), forwarded fresh by
+    the Library on every request. Raises on request failure like
+    `list_live_runs`; a 200 with `available: False` is passed through for the
+    caller to render as unavailable, never as "no sessions"."""
+    raw = _request("/sessions")
+    sessions = [_live_session_record(r) for r in raw.get("sessions") or []]
+    return LiveSessionsResult(
+        sessions=sessions, available=bool(raw.get("available")),
+        reason=raw.get("reason"), generated_at=_iso(raw.get("generated_at")))
+
+
+# The four colour roles Deck publishes per theme and mode (CQ·211, CQ·272).
+THEME_ROLES = ("accent", "on_accent", "wash", "on_wash")
+THEME_MODES = ("light", "dark")
+_THEME_HEX = re.compile(r"#[0-9A-Fa-f]{6}")
+
+
+def _theme_entry(raw: object) -> dict[str, dict[str, str]] | None:
+    """One catalog theme, or `None` unless both modes carry all four roles
+    as `#rrggbb`. These values are written into a page's `<style>` block, so
+    anything else is dropped here: a string the Library stored verbatim from
+    Deck's write must not reach CSS."""
+    if not isinstance(raw, dict):
+        return None
+    entry: dict[str, dict[str, str]] = {}
+    for mode in THEME_MODES:
+        colours = raw.get(mode)
+        if not isinstance(colours, dict):
+            return None
+        picked = {}
+        for role in THEME_ROLES:
+            value = colours.get(role)
+            if not isinstance(value, str) or not _THEME_HEX.fullmatch(value):
+                return None
+            picked[role] = value
+        entry[mode] = picked
+    return entry
+
+
+def get_theme_palette() -> dict[str, dict[str, dict[str, str]]]:
+    """Deck's palette per catalog theme name (`GET /themes/palette`), as
+    `{name: {"light": {role: "#rrggbb"}, "dark": {...}}}`. A theme whose
+    entry is incomplete or not hex is left out (`_theme_entry`), so a caller
+    looking it up falls back as for an unknown name. Answers `{}` while Deck
+    has written nothing (`themes` is null). Raises on request failure."""
+    themes = _request("/themes/palette").get("themes")
+    if not isinstance(themes, dict):
+        return {}
+    out = {}
+    for name, raw in themes.items():
+        entry = _theme_entry(raw)
+        if isinstance(name, str) and entry is not None:
+            out[name] = entry
+    return out
+
+
+def get_project_themes() -> dict[str, str]:
+    """Each project slug's resolved Deck theme name (`GET /themes/projects`).
+    It lists every slug the Library holds, private and personal crews
+    included, so a caller must look up only a unit it has already decided
+    the viewer may see, and never render this map whole. Raises on request
+    failure."""
+    projects = _request("/themes/projects").get("projects")
+    if not isinstance(projects, dict):
+        return {}
+    return {slug: row["theme"] for slug, row in projects.items()
+            if isinstance(slug, str) and isinstance(row, dict)
+            and isinstance(row.get("theme"), str)}
 
 
 @dataclass
@@ -1130,6 +1264,43 @@ def _page_signals(params: dict, *, cap: int | None, human_reserved: bool = False
     return rows
 
 
+def iter_signals(*, kind: list[str], product: str | None = None,
+                  human_reserved: bool = False):
+    """`kind`/`product`-filtered signal rows, newest first, yielded lazily
+    rather than paged to completion first.
+
+    `list_signals` (`cap` included) always reads every row it is going to
+    return before handing any of them back, which is right for a caller that
+    wants a bounded top-N. It is wrong for a caller searching a large kind for
+    one matching row — `activity_build.session_nodes` walking ~1,700
+    `activity-session-tree` memories for the one naming a given session — where
+    paging to completion first means reading every memory to find one. This
+    walks the same cursor/offset path `_page_signals` does, but yields each row
+    as its page arrives, so a caller that stops iterating (a `for` loop that
+    `return`s on a match) never causes the next page to be requested."""
+    params: dict = {"kind": kind}
+    if product:
+        params["product"] = product
+    cursor = None
+    seen = 0
+    while True:
+        page_params = {**params, "limit": MAX_PAGE}
+        if cursor is None:
+            page_params["offset"] = seen
+        else:
+            page_params["cursor"] = cursor
+        page = _request("/signals", page_params, human_reserved=human_reserved)
+        page_rows = page["signals"]
+        seen += len(page_rows)
+        for raw in page_rows:
+            yield _signal_record(raw)
+        if not page["truncated"]:
+            return
+        cursor = page.get("next_cursor")
+        if not isinstance(cursor, str) or not cursor:
+            cursor = None
+
+
 def list_signals(*, source: list[str] | None = None, kind: list[str] | None = None,
                   stream: list[str] | None = None,
                   product: str | None = None, order: str | None = None,
@@ -1201,6 +1372,29 @@ def get_signal_blob(signal_id: str, *, human_reserved: bool = False) -> str | No
                       human_reserved=human_reserved, text=True)
 
 
+def latest_platform_report(kind: str) -> dict | None:
+    """The newest memory of `kind` for product "platform", parsed as JSON —
+    the shared read behind `security_build.load`, `warrant_build.load` and
+    `velocity_build.load`, each the Bosun's own fleet-wide rollup
+    (`security-report`/`warrant-report`/`velocity-report`) recorded as one
+    memory per run, same bytes as the agent-runs file it replaced.
+
+    `None` when the Library has recorded none of this kind, or the newest
+    one's blob is empty — the caller's own empty default applies either way.
+    Raises on a Library failure, like every other read in this module
+    (module docstring), a malformed blob included (`json.JSONDecodeError` is
+    one of `LIBRARY_READ_ERRORS`), since nobody has seen the Bosun write one
+    and a caller that let it through as "no report" would hide that it ever
+    happened."""
+    sigs = list_signals(kind=[kind], product="platform", cap=1)
+    if not sigs:
+        return None
+    blob = get_signal_blob(sigs[0].id)
+    if not blob:
+        return None
+    return json.loads(blob)
+
+
 @dataclass
 class FinishedRunCost:
     """One finished run's `meta.cost` (CQ·154, issue_01M4ZBBQK0KFH9YQ16MNK75HJT).
@@ -1224,12 +1418,13 @@ class FinishedRun:
     canonical project, unlike the raw `repo` string `dashboard_build.
     _canon_product` has to fold for the legacy scorecard ledger.
 
-    No `persona`/`work_item`/`outcome` reader lives in this repo yet — CQ·153
-    (crew attribution, the run list, session activity) still reads run
-    directories for those, waiting on the Bosun's record to carry `crew`,
-    `purpose` and `duration`. They're read here because the signal already
-    carries them and a partial record would be a second thing to remember to
-    widen later.
+    `crew` (the dispatching crew), `purpose`, `started_at`, `ended_at`,
+    `duration_s` and `trial` were added for CQ·153 (crew attribution, the run
+    list, session activity), once the Bosun's own change
+    (agent-platform#1107) started writing them into `meta`. A record written
+    before that change carries none of the six, and all default to `None` so
+    a `FinishedRun` built before this widening (every existing direct
+    construction in this repo's own tests) keeps working unchanged.
 
     `model_resolved` and `exit_status` were added for CQ·156 (the model
     comparison page, issue_01M57NH489EASKMATJ8QFED5EC): `model` is the
@@ -1257,6 +1452,12 @@ class FinishedRun:
     ingested_at: dt.datetime
     model_resolved: str | None = None
     exit_status: str | None = None
+    crew: str | None = None
+    purpose: str | None = None
+    started_at: dt.datetime | None = None
+    ended_at: dt.datetime | None = None
+    duration_s: float | None = None
+    trial: str | None = None
 
 
 def _finished_run(sig: SignalRecord) -> FinishedRun:
@@ -1269,16 +1470,23 @@ def _finished_run(sig: SignalRecord) -> FinishedRun:
             tokens=raw_cost.get("tokens"), by_model=raw_cost.get("by_model"))
     raw_outcome = sig.meta.get("outcome")
     exit_status = raw_outcome.get("exit_status") if isinstance(raw_outcome, dict) else None
+    duration_s = sig.meta.get("duration_s")
+    if isinstance(duration_s, bool) or not isinstance(duration_s, (int, float)):
+        duration_s = None
     return FinishedRun(
         signal_id=sig.id, product=sig.product, run=sig.meta.get("run"),
         persona=sig.meta.get("persona"), repo=sig.meta.get("repo"),
         work_item=sig.meta.get("work_item"), model=sig.meta.get("model"),
         cost=cost, outcome=raw_outcome,
         produced_at=sig.produced_at, ingested_at=sig.ingested_at,
-        model_resolved=sig.meta.get("model_resolved"), exit_status=exit_status)
+        model_resolved=sig.meta.get("model_resolved"), exit_status=exit_status,
+        crew=sig.meta.get("crew"), purpose=sig.meta.get("purpose"),
+        started_at=_iso(sig.meta.get("started_at")), ended_at=_iso(sig.meta.get("ended_at")),
+        duration_s=duration_s, trial=sig.meta.get("trial"))
 
 
-def list_finished_runs(since: dt.datetime, until: dt.datetime | None = None) -> list[FinishedRun]:
+def list_finished_runs(since: dt.datetime, until: dt.datetime | None = None, *,
+                       repo: str | list[str] | None = None) -> list[FinishedRun]:
     """Every `model_resolution` signal produced in `[since, until]`, `until`
     defaulting to now (CQ·154) — the typed read every per-project cost figure
     on the crew view, Home and the dashboards shares, so they read one
@@ -1299,6 +1507,11 @@ def list_finished_runs(since: dt.datetime, until: dt.datetime | None = None) -> 
     offset-fallback page (`_page_signals`'s own `len(rows)` trick) has to be
     rows SEEN, independent of `out` — using `len(out)` here would re-read a
     page already seen once a single row got filtered out of it.
+
+    `repo` narrows the walk to one crew's runs via the Library's repeatable
+    `repo` query filter on `GET /signals` — for `/crews/runs`, which asks for
+    one crew's runs over up to `RUNS_MAX_WINDOW_DAYS` and would otherwise page
+    through every other crew's runs in the same window to get there.
     """
     if until is None:
         until = dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
@@ -1307,6 +1520,8 @@ def list_finished_runs(since: dt.datetime, until: dt.datetime | None = None) -> 
     cursor = None
     while True:
         params: dict = {"kind": ["model_resolution"], "limit": MAX_PAGE}
+        if repo is not None:
+            params["repo"] = [repo] if isinstance(repo, str) else list(repo)
         if cursor is None:
             params["offset"] = seen
         else:
@@ -2099,6 +2314,10 @@ class ReferenceDocument:
     # 2026-09-11 rather than have Orient fetch every body to compute its own.
     blurb: str | None = None
     body_len: int | None = None
+    # Served on an agent document (`kind: agent`) only — confirmed live,
+    # 2026-11-06, on `GET /reference/documents?kind=agent`: `None` on every
+    # other kind, decoded with `.get` for the same reason `blurb` is.
+    model: str | None = None
 
 
 def _reference_document(raw: dict) -> ReferenceDocument:
@@ -2108,7 +2327,7 @@ def _reference_document(raw: dict) -> ReferenceDocument:
         topics=raw.get("topics") or [], audience=raw.get("audience") or [],
         last_reviewed=raw.get("last_reviewed"), updated_at=_iso(raw.get("updated_at")),
         body=raw.get("body"), snippet=raw.get("snippet"), score=raw.get("score"),
-        blurb=raw.get("blurb"), body_len=raw.get("body_len"))
+        blurb=raw.get("blurb"), body_len=raw.get("body_len"), model=raw.get("model"))
 
 
 def _page_reference_documents(params: dict) -> list[dict]:
@@ -2299,6 +2518,77 @@ def list_reference_topics() -> list[ReferenceTopic]:
     `offset`/`truncated` to page past)."""
     raw = _request("/reference/topics")
     return [_reference_topic(r) for r in raw["topics"]]
+
+
+# --- Activation profiles (issue_01M6SFV8QTSXH4PCED1EKGSAFF) ---------------
+#
+# `roster_build.py` used to read the knowledge checkout directly: the agent
+# catalog from `~/Convivy/knowledge/projects/*/agents/*.md`, and each
+# project's lane membership from `~/Convivy/knowledge/projects/<project>/
+# profiles/<lane>.yaml`. Both move onto the Library: the catalog is the
+# `kind: agent` reference documents (`list_reference_documents_unfiltered`
+# above, `model` included), and lane membership is these two routes.
+#
+# `GET /roster` answered neither: every one of its 63 rows carries
+# `source_doc: null`, and 10 of its names are audience labels or retired
+# agents with no reference document at all (confirmed live, 2026-11-06), so
+# `roster_build.load_agents` reads the reference documents directly instead.
+
+
+@dataclass
+class ProfileRow:
+    """One `GET /profiles` row: a (project, variant) activation profile the
+    Library has resolved — `project` is a KB project name, the same one
+    `ReferenceDocument.project` carries, not a registered repo slug."""
+
+    project: str
+    variant: str
+    created_by: str
+    created_at: dt.datetime | None
+    updated_by: str
+    updated_at: dt.datetime | None
+
+
+def _profile_row(raw: dict) -> ProfileRow:
+    return ProfileRow(
+        project=raw["project"], variant=raw["variant"],
+        created_by=raw["created_by"], created_at=_iso(raw.get("created_at")),
+        updated_by=raw["updated_by"], updated_at=_iso(raw.get("updated_at")))
+
+
+def list_profiles() -> list[ProfileRow]:
+    """Every (project, variant) activation profile the Library has resolved
+    (`GET /profiles`), unpaginated — confirmed live 2026-11-06:
+    `{"profiles": [...], "count": 30+}`, one response, no
+    `truncated`/`offset` to page past."""
+    raw = _request("/profiles")
+    return [_profile_row(r) for r in raw["profiles"]]
+
+
+def get_resolved_profile(project: str, variant: str) -> list[dict] | None:
+    """`GET /profiles/{project}/{variant}` — the resolved document set for
+    one project's activation profile, replacing the knowledge repo's own
+    `projects/<project>/profiles/<variant>.yaml` (`roster_build._parse_profile`'s
+    old `audience_contains:` reading, removed alongside this). The Library
+    now resolves the YAML `include` rule itself; this route hands back the
+    documents that rule selected rather than the rule (`GET /profiles`
+    above lists which project/variant profiles exist with no `include`
+    detail — the mirror omission). `None` for a project/variant with no such
+    profile, the same silent skip `_parse_profile` gave a missing YAML file.
+
+    **Confirmed against a live call, 2026-11-06**: each entry is a
+    `/reference/documents`-shaped row (minus `blurb`), e.g.
+    `agent-platform`/`daytime` resolving to `explainer`, `platform-architect`,
+    `platform-coder`, `platform-planner`, `reviewer`, `security-reviewer` and
+    `scout`. An agent entry's slug is the last path segment of its own `id`
+    (`roster_build._lane_agent_ids`), never its `audience`. Indexing with
+    `[...]` rather than `.get` is deliberate: an unexpected shape raises here
+    rather than silently resolving a lane to the wrong agents or to none."""
+    raw = _not_found(f"/profiles/{urllib.parse.quote(project, safe='')}"
+                     f"/{urllib.parse.quote(variant, safe='')}")
+    if raw is None:
+        return None
+    return raw["documents"]
 
 
 # --- Knowledge-commit history (CQ·165, issue_01M57NS8PJRTWJ9H6ZHHYB3BFN) ---
@@ -2789,57 +3079,41 @@ def _ledger_entry(raw: dict) -> LedgerEntry:
 
 
 def list_ledger_entries(*, product: str | None = None) -> list[LedgerEntry]:
-    """Every spend entry, voided ones included, paged to completion. The route
-    does no grouping, so a caller that totals a page set short of complete
-    under-reports without any sign it did."""
+    """Every spend entry, voided ones included, walked to completion with the
+    Library's keyset cursor. The route does no grouping, so a caller that
+    totals a page set short of complete under-reports without any sign it did.
+
+    The cursor is served only at protocol 1.3 (library PR 392), so this route
+    alone asks for it. Each page passes back the previous page's
+    `next_cursor` as `cursor`, never with `offset`, which the Library refuses
+    alongside a cursor, and the walk ends on a page that is not truncated. Offset
+    paging stopped at the Library's 10,000-row cap: on 2026-11-19 the day
+    2026-11-18 held 10,404 entries and the Spending page failed to render
+    (CQ·206). A cursor has no such cap."""
     params = {"product": product} if product else {}
-    rows = _ledger_rows(params)
-    if rows is None:
-        # The unfiltered read already showed the whole ledger is past the cap,
-        # so split straight away rather than re-asking for the same rows as
-        # an all-days window.
-        rows = _split_window(params, dt.date(2000, 1, 1), dt.date(9999, 12, 31))
+    rows: list[dict] = []
+    cursor: str | None = None
+    while True:
+        page_params = {**params, "limit": MAX_PAGE}
+        if cursor is not None:
+            page_params["cursor"] = cursor
+        page = _request("/ledger-entries", page_params, protocol=LEDGER_CURSOR_PROTOCOL)
+        rows.extend(page["entries"])
+        if not page["truncated"]:
+            break
+        # More rows remain, so the walk needs a cursor to reach them. A page
+        # that says so but carries none, such as a Library answering from
+        # before library PR 392, would end the walk short and the Spending
+        # page would under-report with nothing on it saying so. Raise, so the
+        # page reads unavailable. A non-string is refused rather than sent,
+        # as the other cursor walks here refuse it.
+        cursor = page.get("next_cursor")
+        if not isinstance(cursor, str) or not cursor:
+            raise RuntimeError(
+                f"GET /ledger-entries said more entries remain after {len(rows)} "
+                f"but served no cursor to reach them")
     return [_ledger_entry(r) for r in rows]
 
-
-def _ledger_rows(params: dict) -> list[dict] | None:
-    """Every ledger row matching `params`, or None when there are more than
-    `MAX_OFFSET` lets a request reach. The first page is read either way, so
-    a ledger under the cap costs no extra request."""
-    first = _request("/ledger-entries", {**params, "limit": MAX_PAGE, "offset": 0})
-    if first["total"] > MAX_OFFSET:
-        return None
-    rows = list(first["entries"])
-    if first["truncated"]:
-        rows += _page_all("/ledger-entries", "entries", params, start=len(rows))
-    return rows
-
-
-def _ledger_window(params: dict, lo: dt.date, hi: dt.date) -> list[dict]:
-    """Every ledger row whose `day` is in [lo, hi], newer days first. A
-    window holding more rows than `MAX_OFFSET` lets a request reach is split
-    at its midpoint, newer half first. Within a window the route orders by
-    `at`, which can disagree with the Library's local `day` across midnight,
-    so the order is by day and not strictly by `at`; the one caller,
-    `dashboard_build._ledger_section`, groups the rows and is order-blind.
-    `day` is NOT NULL in the Library's schema, so every row falls in one
-    window."""
-    rows = _ledger_rows({**params, "from": lo.isoformat(), "to": hi.isoformat()})
-    if rows is not None:
-        return rows
-    return _split_window(params, lo, hi)
-
-
-def _split_window(params: dict, lo: dt.date, hi: dt.date) -> list[dict]:
-    """[lo, hi] read as its two halves, newer half first, for a window
-    already known to be past the cap."""
-    if lo == hi:
-        # One day cannot be split further, and recursing on it would not end.
-        raise RuntimeError(f"ledger day {lo} holds more entries than the Library's "
-                           f"offset cap of {MAX_OFFSET} lets a reader page")
-    mid = lo + (hi - lo) // 2
-    return (_ledger_window(params, mid + dt.timedelta(days=1), hi)
-            + _ledger_window(params, lo, mid))
 
 
 @dataclass
@@ -3003,3 +3277,201 @@ def person_scope(email: str) -> frozenset[str]:
     raw = _request("/people/by-email/projects", json_body={"email": email},
                     human_reserved=True)
     return frozenset(raw["projects"])
+
+
+# --- GitHub read surface (CQ·180) --------------------------------------------
+#
+# The Keel's own GitHub capture (`bin/pr-state-capture`, `bin/github-activity-
+# capture`) now serves what `merge_queue_build` and `code_health_build` used
+# to shell out to `gh` for. `repo` is owner-prefixed (`"convivy/<repo>"`)
+# everywhere below, matching every row the capture writes; a bare repo name
+# matches nothing rather than raising.
+
+
+@dataclass
+class PrStateRow:
+    """One pull request's captured state, as `GET /signals/pr-state` serves
+    it — the Keel's own GitHub capture, joined with the matching CI result
+    by head commit. Every field below matches `bin/pr-state-capture`'s own
+    row shape (`rows_from_pulls`, `_delivered_identity`) and the Library
+    hands back the `meta` dict it was given, field for field.
+
+    `mergeable` is GitHub's REST `mergeable_state` vocabulary (`"dirty"`,
+    `"blocked"`, `"clean"`, ... or `None`), not the GraphQL
+    `CONFLICTING`/`MERGEABLE` this client read before CQ·180. `"blocked"` is
+    the common, non-conflict case on every convivy repo — its ruleset
+    reserves `main` for the operator — so only `"dirty"` is a real conflict,
+    and `None` is not one either.
+
+    `review_decision` is null on every row today: the review cycle here
+    posts verdicts as PR comments, never GitHub reviews, and no convivy repo
+    carries a required-review branch rule (CQ·180 comment 6490). Carried
+    through rather than dropped, so a row that does start carrying one needs
+    no client change to render.
+
+    `ci_conclusion`/`ci_workflow`/`ci_run_url`/`ci_captured`/
+    `ci_last_captured_at`/`ci_capture_stale` replace the old
+    `statusCheckRollup` read (`platform/contracts/library-protocol`'s own
+    section on this route's additive fields): `ci_captured` says whether
+    this repo's CI capture has ever recorded a result for this PR at all,
+    and `ci_capture_stale` says capture has recorded nothing since this PR's
+    current `head_sha` appeared — the one distinction `ci_conclusion is
+    None` alone cannot make from plain "checks haven't finished"."""
+
+    repo: str
+    number: int
+    title: str
+    author: str
+    draft: bool
+    head_sha: str
+    state: str
+    produced_at: dt.datetime | None
+    ingested_at: dt.datetime
+    mergeable: str | None
+    review_decision: str | None
+    created_at: dt.datetime | None
+    merged_at: dt.datetime | None
+    ci_conclusion: str | None
+    ci_workflow: str | None
+    ci_run_url: str | None
+    ci_captured: bool
+    ci_last_captured_at: dt.datetime | None
+    ci_capture_stale: bool
+
+
+def _pr_state_row(raw: dict) -> PrStateRow:
+    return PrStateRow(
+        repo=raw["repo"], number=raw["number"], title=raw.get("title") or "",
+        author=raw.get("author") or "unknown", draft=bool(raw.get("draft")),
+        head_sha=raw.get("head_sha") or "", state=raw.get("state") or "",
+        produced_at=_iso(raw.get("produced_at")), ingested_at=_iso(raw["ingested_at"]),
+        mergeable=raw.get("mergeable"), review_decision=raw.get("review_decision"),
+        created_at=_iso(raw.get("created_at")), merged_at=_iso(raw.get("merged_at")),
+        ci_conclusion=raw.get("ci_conclusion"), ci_workflow=raw.get("ci_workflow"),
+        ci_run_url=raw.get("ci_run_url"), ci_captured=bool(raw.get("ci_captured")),
+        ci_last_captured_at=_iso(raw.get("ci_last_captured_at")),
+        ci_capture_stale=bool(raw.get("ci_capture_stale")))
+
+
+def list_pr_state(*, repo: list[str] | None = None, product: str | None = None,
+                  closed_within_days: int = 0) -> list[PrStateRow]:
+    """Pull request rows from `GET /signals/pr-state`, paged to completion:
+    every currently-OPEN pull request, plus one closed or merged within
+    `closed_within_days` (0 — the default — keeps OPEN rows only, what the
+    merge queue and code health's open-PR/oldest-age figures both want;
+    `project_build._merged_prs` widens it to reach its own recently-merged
+    window instead).
+
+    `repo` (repeatable, owner-prefixed) and `product` narrow the read."""
+    params: dict = {"closed_within_days": closed_within_days}
+    if repo:
+        params["repo"] = repo
+    if product:
+        params["product"] = product
+    return [_pr_state_row(r) for r in _page_all("/signals/pr-state", "prs", params)]
+
+
+@dataclass
+class CiWorkflowRun:
+    """One `ci.yml` workflow run, as `GET /signals/ci-workflow-runs` serves
+    it — the Keel's own capture, replacing a `gh run list` call. Carries no
+    `repo` of its own: a caller asks per repo (`repo=["convivy/<repo>"]`),
+    the way `code_health_build.harvest` asked `gh run list --repo` one repo
+    at a time before CQ·180, so there is nothing here to disambiguate."""
+
+    run_id: int
+    branch: str
+    head_sha: str
+    event: str
+    status: str
+    conclusion: str | None
+    created_at: dt.datetime | None
+    updated_at: dt.datetime | None
+
+
+# `MAX_CI_WORKFLOW_RUN_COUNT` in the Library's `app.py`: the route refuses a
+# larger `count` with a 400.
+_CI_WORKFLOW_ROW_CAP = 100
+
+
+def _ci_workflow_run(raw: dict) -> CiWorkflowRun:
+    return CiWorkflowRun(
+        run_id=raw["run_id"], branch=raw.get("branch") or "",
+        head_sha=raw.get("head_sha") or "", event=raw.get("event") or "",
+        status=raw.get("status") or "", conclusion=raw.get("conclusion"),
+        created_at=_iso(raw.get("created_at")), updated_at=_iso(raw.get("updated_at")))
+
+
+def list_ci_workflow_runs(*, repo: list[str], branch: list[str] | None = None,
+                          count: int = 20) -> list[CiWorkflowRun]:
+    """Up to `count` distinct `ci.yml` runs per this read, newest first, each
+    at its newest capture — `GET /signals/ci-workflow-runs`. `repo` and
+    `branch` are both repeatable.
+
+    **The route's `count` counts capture rows, not runs.** A run captured
+    queued, then in progress, then completed is three rows sharing one
+    `run_id`, newest capture first. On 2026-11-06 selector's main branch
+    answered `count=20` with 9 distinct runs and a pass rate of 0.89, where
+    GitHub's latest 20 read 0.95. So this asks for the route's maximum and
+    keeps each run's first row. Taking 20 distinct runs from a 100-row read
+    matched GitHub's conclusions exactly on selector, agent-platform and
+    sous-chef, on main and across all branches."""
+    params: dict = {"repo": repo, "count": _CI_WORKFLOW_ROW_CAP}
+    if branch:
+        params["branch"] = branch
+    page = _request("/signals/ci-workflow-runs", params)
+    newest_capture: dict[int, dict] = {}
+    for raw in page["runs"]:
+        newest_capture.setdefault(raw["run_id"], raw)
+    return [_ci_workflow_run(r) for r in list(newest_capture.values())[:count]]
+
+
+@dataclass
+class PrMergedCount:
+    repo: str
+    count: int
+
+
+def list_pr_merged_counts(*, window_days: int) -> list[PrMergedCount]:
+    """Pull requests merged in the trailing `window_days`, one row per repo
+    that merged any — `GET /signals/pr-merged-counts`. A repo absent from
+    the result merged none in the window; this client never fills in a zero
+    row for it, so a caller wanting a repo's count regardless looks it up
+    with `.get(repo, 0)` over a dict keyed from this list."""
+    page = _request("/signals/pr-merged-counts", {"window_days": window_days})
+    return [PrMergedCount(repo=r["repo"], count=r["count"]) for r in page["merged_counts"]]
+
+
+@dataclass
+class CoverageRow:
+    """One repo's latest coverage figure, as `GET /signals/coverage` serves
+    it, read main-only (CQ·636): a repo whose newest coverage artifact is on
+    a feature branch reads `percent: None` with a `reason` here, unlike the
+    `coverage_pct`/`parse_coverage_pct` read this replaces, which took the
+    newest artifact from any branch. `percent` is 0..100, matching the
+    artifact's own units — `code_health_build` stores a 0..1 fraction, so a
+    caller divides by 100 at the read, the way `parse_coverage_pct` used to
+    for the artifact it parsed directly."""
+
+    repo: str
+    percent: float | None
+    source: str | None
+    workflow_run_id: int | None
+    head_sha: str | None
+    branch: str | None
+    artifact_created_at: dt.datetime | None
+    reason: str | None
+
+
+def _coverage_row(raw: dict) -> CoverageRow:
+    return CoverageRow(
+        repo=raw["repo"], percent=raw.get("percent"), source=raw.get("source"),
+        workflow_run_id=raw.get("workflow_run_id"), head_sha=raw.get("head_sha"),
+        branch=raw.get("branch"), artifact_created_at=_iso(raw.get("artifact_created_at")),
+        reason=raw.get("reason"))
+
+
+def list_coverage() -> list[CoverageRow]:
+    """Every repo's latest main-only coverage figure — `GET /signals/coverage`."""
+    page = _request("/signals/coverage")
+    return [_coverage_row(r) for r in page["coverage"]]

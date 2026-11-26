@@ -709,3 +709,19 @@ def test_a_missing_registry_raises_for_sandbox_repos(tmp_path, monkeypatch):
     monkeypatch.setenv("PROJECTS_JSON", str(tmp_path / "absent.json"))
     with pytest.raises(crew_registry.RegistryUnavailable):
         crew_registry.sandbox_repos()
+
+
+@pytest.mark.parametrize("unit,expected", [
+    ({"repos": ["agent-platform"], "home_dir": "<root>/agent-platform"}, "agent-platform"),
+    ({"repos": ["library", "knowledge"], "home_dir": "<root>/library"}, "library"),
+    ({"repos": ["nyh-etc"], "home_dir": "<root>/nyh/nyh-etc"}, "nyh-etc"),
+    ({"repos": ["substrate"], "home_dir": "<root>/elsewhere"}, None),
+    ({"repos": ["x"]}, None),
+])
+def test_home_repo_is_the_home_dirs_last_segment_only_when_it_is_a_repo(
+        tmp_path, monkeypatch, unit, expected):
+    path = tmp_path / "projects.json"
+    path.write_text(json.dumps({"proj": unit}))
+    monkeypatch.setenv("PROJECTS_JSON", str(path))
+    assert crew_registry.home_repo("proj") == expected
+    assert crew_registry.home_repo("unknown") is None

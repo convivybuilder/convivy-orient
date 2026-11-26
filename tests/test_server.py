@@ -221,15 +221,37 @@ def test_full_emails_missing_file_grants_no_full_tier(tmp_path, monkeypatch):
 
 
 def test_no_tailnet_listener_binds_loopback_only(tmp_path, monkeypatch):
+    monkeypatch.delenv("ORIENT_LISTEN_SOCKET", raising=False)
     monkeypatch.setattr(srv.tailnet_identity, "TAILNET_CONFIG", tmp_path / "does-not-exist.json")
     assert srv._listener_binds() == [srv._LOOPBACK_BIND]
 
 
 def test_tailnet_listener_configured_adds_a_second_bind(tmp_path, monkeypatch):
+    monkeypatch.delenv("ORIENT_LISTEN_SOCKET", raising=False)
     f = tmp_path / "tailnet.json"
     f.write_text(json.dumps({"enabled": True, "bind": "192.0.2.1", "port": 9100}))
     monkeypatch.setattr(srv.tailnet_identity, "TAILNET_CONFIG", f)
     assert srv._listener_binds() == [srv._LOOPBACK_BIND, ("192.0.2.1", 9100)]
+
+
+def test_a_named_socket_replaces_the_loopback_bind(tmp_path, monkeypatch):
+    monkeypatch.setenv("ORIENT_LISTEN_SOCKET", "/run/orient/orient.sock")
+    monkeypatch.setattr(srv.tailnet_identity, "TAILNET_CONFIG", tmp_path / "does-not-exist.json")
+    assert srv._listener_binds() == [("/run/orient/orient.sock", None)]
+
+
+def test_a_named_socket_leaves_the_tailnet_bind_alone(tmp_path, monkeypatch):
+    monkeypatch.setenv("ORIENT_LISTEN_SOCKET", "/run/orient/orient.sock")
+    f = tmp_path / "tailnet.json"
+    f.write_text(json.dumps({"enabled": True, "bind": "192.0.2.1", "port": 9100}))
+    monkeypatch.setattr(srv.tailnet_identity, "TAILNET_CONFIG", f)
+    assert srv._listener_binds() == [("/run/orient/orient.sock", None), ("192.0.2.1", 9100)]
+
+
+def test_an_empty_socket_value_names_no_socket(tmp_path, monkeypatch):
+    monkeypatch.setenv("ORIENT_LISTEN_SOCKET", "")
+    monkeypatch.setattr(srv.tailnet_identity, "TAILNET_CONFIG", tmp_path / "does-not-exist.json")
+    assert srv._listener_binds() == [srv._LOOPBACK_BIND]
 
 
 # --- tailnet listener identity (whois), end to end (CQ·150, E21) ------------
@@ -471,6 +493,22 @@ def test_write_api_identity_on_tailnet_is_whois_never_the_header(
     assert api_common.resolve_identity(_api_request(("192.0.2.77", 8099), forged)) is None
 
 
+def test_write_api_identity_on_the_socket_is_cloudflare_access(tailnet_live_server, monkeypatch):
+    """A request on the named socket takes the Cloudflare Access path, with the
+    ASGI "server" and "client" uvicorn gives a Unix socket."""
+    import api_common
+    from starlette.requests import Request
+    path = "/run/orient/orient.sock"
+    monkeypatch.setitem(srv.tailnet_identity._bound, (path, None), srv.tailnet_identity.LOOPBACK)
+    request = Request({
+        "type": "http", "method": "POST", "path": "/api/x", "query_string": b"",
+        "headers": [(srv.EMAIL_HEADER.lower().encode(), b"person-a@example.com")],
+        "server": (path, None), "client": None,
+    })
+    ident_ = api_common.resolve_identity(request)
+    assert ident_ is not None and ident_.actor == "person-a@example.com"
+
+
 _SERVE_SCRIPT = """
 import asyncio, json, os, sys
 sys.path.insert(0, os.getcwd())
@@ -529,6 +567,123 @@ def test_sigterm_stops_every_listener(tmp_path):
         if proc.poll() is None:
             proc.kill()
             proc.wait()
+
+
+# The server below runs on a real Unix socket, through real uvicorn, so the
+# ASGI scope the identity gate reads is the one a tunnel's request produces.
+_SOCKET_SERVE_SCRIPT = """
+import asyncio, os, sys
+sys.path.insert(0, os.getcwd())
+from pathlib import Path
+import access_identity, home_build, library_client, server, tailnet_identity
+state = Path(sys.argv[1])
+server._LOOPBACK_BIND = ("127.0.0.1", int(sys.argv[2]))
+server.ACCESS_LOG = state / "access.log"
+server.SITE = state / "site"
+access_identity.TIERS = state / "tiers.json"
+access_identity.JWT_CONFIG = state / "jwt.json"
+tailnet_identity.TAILNET_CONFIG = state / "absent.json"
+library_client.person_scope = lambda email: frozenset({"*"})
+home_build.live_html = lambda tier, label="", email=None, *, scope, whole_fleet: f"HOME-{tier}"
+asyncio.run(server._serve())
+"""
+
+
+def _socket_get(path: str, headers: dict | None = None) -> tuple[int, str]:
+    """GET / over the Unix socket at `path`, carrying `headers`."""
+    import http.client
+    import socket
+
+    class _Conn(http.client.HTTPConnection):
+        def connect(self):
+            self.sock = socket.socket(socket.AF_UNIX)
+            self.sock.settimeout(5)
+            self.sock.connect(path)
+
+    conn = _Conn("team.example.com")
+    try:
+        conn.request("GET", "/", headers=headers or {})
+        r = conn.getresponse()
+        return r.status, r.read().decode()
+    finally:
+        conn.close()
+
+
+def _start_socket_server(state, sock, port):
+    import subprocess
+    import sys as _sys
+    from pathlib import Path
+    env = {k: v for k, v in __import__("os").environ.items() if k != srv._WARM_ENV}
+    env["ORIENT_LISTEN_SOCKET"] = sock
+    proc = subprocess.Popen(
+        [_sys.executable, "-c", _SOCKET_SERVE_SCRIPT, str(state), str(port)],
+        cwd=Path(srv.__file__).parent, env=env,
+        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    deadline = time.monotonic() + 30
+    while True:
+        assert proc.poll() is None, proc.stderr.read().decode()
+        assert time.monotonic() < deadline, "the socket listener never came up"
+        try:
+            _socket_get(sock)
+            return proc
+        except OSError:
+            time.sleep(0.1)
+
+
+def _stop(proc) -> None:
+    import signal
+    if proc.poll() is None:
+        proc.send_signal(signal.SIGTERM)
+        try:
+            proc.wait(timeout=15)
+        except Exception:
+            proc.kill()
+            proc.wait()
+            raise
+
+
+def test_the_socket_serves_through_the_access_gate_in_place_of_the_port(tmp_path):
+    """Orient itself, on a real socket: the port stays closed, the Access gate
+    runs on the socket in both phases, and a restart binds over the socket the
+    last process left behind. Each 200 also shows `listener_for` recognised the
+    socket, because an unrecognised listener is refused whatever it carries."""
+    import shutil
+    import tempfile
+    state = tmp_path / "state"
+    (state / "site").mkdir(parents=True)
+    (state / "tiers.json").write_text(json.dumps({"full": ["person-a@example.com"]}))
+    jwtc = state / "jwt.json"
+    jwtc.write_text(json.dumps({"enforce": False}))
+    # A short path: macOS limits a Unix socket path to 103 bytes, which a
+    # pytest tmp_path can exceed.
+    sock_dir = tempfile.mkdtemp(prefix="orient-", dir="/tmp")
+    sock = f"{sock_dir}/orient.sock"
+    port = _free_port()
+    email = {srv.EMAIL_HEADER: "person-a@example.com"}
+    proc = None
+    try:
+        proc = _start_socket_server(state, sock, port)
+        assert not _accepts(port)
+        assert _socket_get(sock, email) == (200, "HOME-full")
+        assert _socket_get(sock)[0] == 403
+
+        # jwt.json is re-read per request. Enforcing, the email header alone
+        # no longer names anyone, on the socket as on the port.
+        jwtc.write_text(json.dumps({"enforce": True, "team_domain": "t.example.com",
+                                    "aud": "x"}))
+        assert _socket_get(sock, email)[0] == 403
+        jwtc.write_text(json.dumps({"enforce": False}))
+
+        _stop(proc)
+        proc = _start_socket_server(state, sock, port)
+        assert _socket_get(sock, email) == (200, "HOME-full")
+        _stop(proc)
+        assert proc.returncode is not None
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        shutil.rmtree(sock_dir, ignore_errors=True)
 
 
 # --- /dashboard tier gate (in-process integration) ---------------------------
@@ -810,6 +965,48 @@ def test_a_project_page_leaks_nothing_to_a_contractor(live_server, monkeypatch):
 
 def test_a_trailing_slash_on_projects_is_a_404(live_server):
     code, _ = _get(live_server, "/projects/", "operator@example.com")
+    assert code == 404
+
+
+def test_a_repo_of_a_visible_unit_redirects_to_its_project_page(live_server, tmp_path, monkeypatch):
+    """CQ·197: `/projects/<repo>` redirects (302) to its owning unit's own
+    `/projects/<unit>` page."""
+    registry = tmp_path / "projects.json"
+    registry.write_text(json.dumps({
+        "alpha": {"crew": "alpha", "lifecycle": "active", "entity": "convivy",
+                 "repos": ["alpha-repo"]}}))
+    monkeypatch.setenv("PROJECTS_JSON", str(registry))
+    r = live_server.get("/projects/alpha-repo", headers={srv.EMAIL_HEADER: "operator@example.com"})
+    assert r.status_code == 302
+    assert r.headers["location"] == "/projects/alpha"
+
+
+def test_a_private_units_own_page_404s_to_a_whole_fleet_viewer(live_server, tmp_path, monkeypatch):
+    """A private, personal or archived unit's own page 404s to every viewer,
+    a whole-fleet administrator included (ARCH-228: tier is a security
+    boundary, not a display preference)."""
+    registry = tmp_path / "projects.json"
+    registry.write_text(json.dumps({
+        "secret": {"crew": "secret", "lifecycle": "active", "entity": "convivy",
+                  "private": True, "repos": ["secret-repo"]}}))
+    monkeypatch.setenv("PROJECTS_JSON", str(registry))
+    code, _ = _get(live_server, "/projects/secret", "operator@example.com")
+    assert code == 404
+
+
+def test_a_personal_units_repository_address_404s_to_a_whole_fleet_viewer(
+        live_server, tmp_path, monkeypatch):
+    """A personal-entity unit is excluded by the entity check alone — its
+    own `private` field is left unset here on purpose, the real
+    `personal-ask`'s own shape."""
+    registry = tmp_path / "projects.json"
+    registry.write_text(json.dumps({
+        "personal-ask": {"crew": "personal-ask", "lifecycle": "active",
+                         "entity": "personal", "repos": ["personal-ask-repo"]}}))
+    monkeypatch.setenv("PROJECTS_JSON", str(registry))
+    code, _ = _get(live_server, "/projects/personal-ask-repo", "operator@example.com")
+    assert code == 404
+    code, _ = _get(live_server, "/projects/personal-ask", "operator@example.com")
     assert code == 404
 
 
@@ -1584,10 +1781,24 @@ def test_activity_nodes_serves_one_tree_to_the_full_tier_only(live_server, tmp_p
     patched directly here to make good on that sentinel's own intent.
     """
     import activity_build
+    library_fake.patch(monkeypatch)
+    # `library_fake.patch` replaces the fixture's own broad `person_scope`
+    # stub with one that answers the empty set for any email not seeded —
+    # re-seed the operator's so `/activity/nodes`'s own `not scope` 404 guard
+    # does not fire ahead of the tier check this test is actually about.
+    library_fake.seed_person_scope("operator@example.com", frozenset({"*"}))
     monkeypatch.setattr(srv.crew_registry, "covers_every_project", lambda scope: True)
-    f = tmp_path / "sessions.json"
-    f.write_text(json.dumps({"sessions": [{"session_id": "s-1", "nodes": [{"agent": "w"}]}]}))
-    monkeypatch.setattr(activity_build, "ACTIVITY_FILE", f)
+    library_fake.seed_signal(
+        id="sig_act_summary", source="agent-activity-report", kind=activity_build.SUMMARY_KIND,
+        actor="agent-activity-report", ingested_by="bosun-agent",
+        product=activity_build.MEMORY_PRODUCT, privacy_class="internal",
+        content=json.dumps({"generated_at": "2026-09-01T00:10:00Z", "session_count": 1,
+                            "sessions": [{"session_id": "s-1", "has_worker_tree": True}]}))
+    library_fake.seed_signal(
+        id="sig_act_tree", source="agent-activity-report", kind=activity_build.TREE_KIND,
+        actor="agent-activity-report", ingested_by="bosun-agent",
+        product=activity_build.MEMORY_PRODUCT, privacy_class="internal",
+        meta={"session_id": "s-1", "tree_sha256": "x"}, content=json.dumps([{"agent": "w"}]))
     r = live_server.get("/activity/nodes?id=s-1", headers={srv.EMAIL_HEADER: "operator@example.com"})
     assert r.status_code == 200, r.text
     assert r.json() == {"nodes": [{"agent": "w"}]}
@@ -1602,10 +1813,6 @@ def test_activity_nodes_answers_an_empty_scope_like_a_contractor(live_server, tm
     """E19·5: /activity shows an empty-scope viewer the no-projects page, so
     its JSON endpoint must not hand them a session's tree either. They get
     the contractor's 404, body included."""
-    import activity_build
-    f = tmp_path / "sessions.json"
-    f.write_text(json.dumps({"sessions": [{"session_id": "s-1", "nodes": [{"agent": "w"}]}]}))
-    monkeypatch.setattr(activity_build, "ACTIVITY_FILE", f)
     contractor = live_server.get("/activity/nodes?id=s-1", headers={srv.EMAIL_HEADER: "emily@example.com"})
     monkeypatch.setattr(srv.library_client, "person_scope", lambda email: frozenset())
     r = live_server.get("/activity/nodes?id=s-1", headers={srv.EMAIL_HEADER: "operator@example.com"})
@@ -2098,6 +2305,13 @@ def test_scope_line_is_filled_on_every_dynamic_id_page(live_server, monkeypatch)
     monkeypatch.setattr(srv.signals_build, "detail_html", lambda signal_id, **kw: stub)
     monkeypatch.setattr(srv.reference_doc_build, "detail_html",
                         lambda doc_id, scope, whole_fleet: stub)
+    # `resolve_name` runs for real ahead of `detail_html` now (CQ·197) — this
+    # test's placeholder scope covers neither "alpha" nor every project, so
+    # it is stubbed too, the same way `detail_html` is, to isolate what this
+    # test actually checks (the substitution), not the registry's own
+    # eligibility and scope rules.
+    monkeypatch.setattr(srv.project_build, "resolve_name",
+                        lambda name, scope, whole_fleet: ("unit", name))
     monkeypatch.setattr(srv.project_build, "detail_html",
                         lambda name, scope, whole_fleet: stub)
 
@@ -2256,16 +2470,20 @@ def test_nav_href_discovery_is_not_vacuous():
     would still be satisfied by the other copy. _ROOM_SUBNAV and
     _PRODUCTS_SUBNAV retired with the vaults-mirror reshape (epic
     issue_01M0TKX6DW2E1TXGN9QT6K61J5 step 2); _NARROW_LINKS and
-    _DOCUMENTS_SUBNAV replaced them.
+    _DOCUMENTS_SUBNAV replaced them. _CREWS_SUBNAV retired 2026-11-15
+    (design-critic problem 1, the operator approved); _PROJECTS_SUBNAV replaced it.
     """
     tables = _nav_tables()
     for expected in ("_DEFAULT_LINKS", "_NARROW_LINKS", "_DOCUMENTS_SUBNAV",
-                     "_DASHBOARD_SUBNAV", "_CHART_HOUSE_SUBNAV", "_ARCHIVES_SUBNAV"):
+                     "_DASHBOARD_SUBNAV", "_CHART_HOUSE_SUBNAV", "_ARCHIVES_SUBNAV",
+                     "_PROJECTS_SUBNAV"):
         assert expected in tables, f"nav href discovery no longer matches {expected}"
     assert "_ROOM_SUBNAV" not in tables and "_PRODUCTS_SUBNAV" not in tables
+    assert "_CREWS_SUBNAV" not in tables
     hrefs = set(_nav_hrefs())
     for expected in ("/", "/room", "/writing-desk", "/reference", "/overview",
-                     "/engineering/roster",
+                     "/engineering/roster", "/engineering/policy",
+                     "/projects", "/crews", "/crews/runs",   # Projects sub-strip
                      "/products/release-notes",      # Chart House sub-strip
                      "/reference/briefings",          # Archives sub-strip
                      "/spending",                    # Dashboards sub-strip
@@ -2377,9 +2595,9 @@ def test_every_full_only_route_has_a_nav_entry():
 
 def test_nav_component_contractor_dashboards_and_chart_house_substrips():
     """The tier gate is `if tier != "full": pass` ahead of every subnav elif
-    branch (Dashboards, Chart House, Crews, Archives, Documents) — one guard
-    for all five rather than one per branch, since the narrow tier's rail
-    (`_NARROW_LINKS`) never has a subnav to leak in the first place.
+    branch (Dashboards, Chart House, Projects, Archives, Documents) — one
+    guard for all five rather than one per branch, since the narrow tier's
+    rail (`_NARROW_LINKS`) never has a subnav to leak in the first place.
     Dashboards and Chart House (which now carries Release Notes, since
     Products dissolved) are exercised here for a contractor `current`.
     """
@@ -2392,19 +2610,26 @@ def test_nav_component_contractor_dashboards_and_chart_house_substrips():
             assert f'href="{leaked}"' not in html, f"contractor nav leaked {leaked} on {page}"
 
 
-def test_cq160_nav_entries_appear_in_their_subnavs_for_a_full_tier_viewer():
-    """CQ·160 (revise round 2): the two nav entries this change added —
-    "Projects" in the Chart House subnav and "Past runs" in the Crews
-    subnav — had no test pinning them. Reverting just the two tuples passed
-    the whole suite. This test renders each subnav for a full-tier viewer
-    and asserts each entry's href and label are present."""
+def test_nav_entries_appear_in_the_projects_subnav_for_a_full_tier_viewer():
+    """Design-critic problem 1 (the operator approved 2026-11-15): Projects
+    takes Crews' rail slot and _PROJECTS_SUBNAV replaces _CREWS_SUBNAV,
+    carrying Projects, Crews, Past runs, Roster and Policy. This test
+    renders the subnav for a full-tier viewer and asserts each entry's href
+    and label are present — and that Projects no longer sits in Chart
+    House's own subnav, where CQ·160 (revise round 2) had placed it."""
     import design_system as ds
+    projects_html = ds.nav_component("/projects", "full")
+    sub = projects_html.split('aria-label="Projects navigation"', 1)[1]
+    for href, label in (("/projects", "Projects"), ("/crews", "Crews"),
+                        ("/crews/runs", "Past runs"),
+                        ("/engineering/roster", "Roster"),
+                        ("/engineering/policy", "Policy")):
+        assert f'href="{href}"' in sub
+        assert f'>{label}</a>' in sub
+
     chart_html = ds.nav_component("/chart-house", "full")
-    assert 'href="/projects"' in chart_html
-    assert ">Projects</a>" in chart_html
-    crews_html = ds.nav_component("/crews", "full")
-    assert 'href="/crews/runs"' in crews_html
-    assert ">Past runs</a>" in crews_html
+    chart_sub = chart_html.split('aria-label="Chart House navigation"', 1)[1]
+    assert 'href="/projects"' not in chart_sub
 
 
 def test_no_full_only_route_ever_appears_in_a_contractor_nav():

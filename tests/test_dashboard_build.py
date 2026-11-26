@@ -8,7 +8,39 @@ page; these pin the Python normalization.
 import json
 import re
 
+import pytest
+
 import dashboard_build as db
+
+
+def _serve_history_file(monkeypatch, directory):
+    """Serve `directory/history.jsonl`, read when the panel renders, as the
+    newest `cost-history` memory's rows, standing in for the Library read
+    (CQ·181) the way these tests used to point `COST_DIR` at a directory."""
+    path = directory / "history.jsonl"
+    monkeypatch.setattr(db, "_load_cost_history", lambda: [
+        json.loads(line) for line in (path.read_text().splitlines() if path.exists() else [])
+        if line.strip()])
+
+
+def _stub_snapshot(monkeypatch, snap):
+    """Point `load_latest_snapshot` at `snap` directly, standing in for the
+    Library read (CQ·181) the way these tests used to write latest.json
+    straight into a cost-report directory."""
+    monkeypatch.setattr(db, "load_latest_snapshot", lambda: snap)
+
+
+@pytest.fixture(autouse=True)
+def _no_outcomes_by_default(monkeypatch):
+    """`cost_performance_render` always calls `_load_outcomes()`, now a
+    Library read (CQ·181) rather than a possibly-missing local file.
+    Defaults it to "none recorded" — the same graceful answer
+    `_load_outcomes` itself gives when the Library has none — so a test
+    exercising only the scorecard table needs no outcomes stub of its own. A
+    test that cares about outcomes overrides this with its own
+    `monkeypatch.setattr(db, "_load_outcomes", ...)`."""
+    monkeypatch.setattr(db, "_load_outcomes",
+                        lambda: {"outcome_count": 0, "outcomes": [], "generated_at": None})
 
 
 def test_provider_of():
@@ -48,22 +80,15 @@ def test_week_is_monday_anchored():
     assert db._week(None) == ""
 
 
-def _write(path, rows):
-    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
-
-
-def test_normalize_joins_judge_and_maps_dimensions(tmp_path, monkeypatch):
-    sc = tmp_path / "scorecard.jsonl"
-    jg = tmp_path / "judge.jsonl"
-    _write(sc, [{
+def test_normalize_joins_judge_and_maps_dimensions(monkeypatch):
+    monkeypatch.setattr(db.scorecard_mirror, "scorecard_rows", lambda: [{
         "run_id": "run-1", "date": "2026-06-03", "agent": "bug-fixer",
         "model": "deepseek/deepseek-chat", "billing_source": "provider_api:deepseek",
         "repo": "alpha", "cost_usd": 0.02, "pr_state": "MERGED", "merged": True,
         "survived": True, "ci_first_pass": True, "pr_number": 5,
     }])
-    _write(jg, [{"run_id": "run-1", "review_thoroughness": 4, "fix_quality": 5}])
-    monkeypatch.setattr(db, "SCORECARD", sc)
-    monkeypatch.setattr(db, "JUDGE", jg)
+    monkeypatch.setattr(db.scorecard_mirror, "judge_rows",
+                        lambda: [{"run_id": "run-1", "review_thoroughness": 4, "fix_quality": 5}])
 
     facts = db.normalize()
     assert len(facts) == 1
@@ -74,10 +99,20 @@ def test_normalize_joins_judge_and_maps_dimensions(tmp_path, monkeypatch):
     assert f["source"] == "run"
 
 
-def test_normalize_tolerates_missing_ledgers(tmp_path, monkeypatch):
-    monkeypatch.setattr(db, "SCORECARD", tmp_path / "absent.jsonl")
-    monkeypatch.setattr(db, "JUDGE", tmp_path / "absent3.jsonl")
+def test_normalize_tolerates_an_empty_but_synced_mirror(monkeypatch):
+    """A mirror that completed its first sync and found nothing recorded is
+    not the same as one that never synced (`MirrorUnavailable` below) — it
+    answers an empty fact list, same as the old missing-ledger-files
+    behaviour."""
+    monkeypatch.setattr(db.scorecard_mirror, "scorecard_rows", lambda: [])
+    monkeypatch.setattr(db.scorecard_mirror, "judge_rows", lambda: [])
     assert db.normalize() == []
+
+
+def test_normalize_raises_mirror_unavailable_before_the_first_sync(monkeypatch):
+    monkeypatch.setattr(db.scorecard_mirror, "scorecard_rows", lambda: None)
+    with pytest.raises(db.scorecard_mirror.MirrorUnavailable):
+        db.normalize()
 
 
 def test_render_is_self_contained_and_substitutes(tmp_path, monkeypatch):
@@ -107,9 +142,9 @@ def test_render_has_metric_tooltips():
     assert "API list price" in html and "flat plan" in html
 
 
-def test_cost_panel_no_snapshot(tmp_path, monkeypatch):
-    # missing latest.json → graceful placeholder, no crash
-    monkeypatch.setattr(db, "COST_DIR", tmp_path)
+def test_cost_panel_no_snapshot(monkeypatch):
+    # no snapshot recorded yet → graceful placeholder, no crash
+    _stub_snapshot(monkeypatch, {})
     html = db.cost_panel_html()
     assert "Spend — all sessions" in html and "No cost snapshot yet" in html
 
@@ -117,11 +152,11 @@ def test_cost_panel_no_snapshot(tmp_path, monkeypatch):
 def test_cost_panel_tooltip_does_not_point_at_slack(tmp_path, monkeypatch):
     # The operator stopped reading Slack 2026-07-21; the tooltip used to end "also
     # posted to #agent-cost", which reaches nobody.
-    monkeypatch.setattr(db, "COST_DIR", tmp_path)
-    (tmp_path / "latest.json").write_text(json.dumps({
+    _serve_history_file(monkeypatch, tmp_path)
+    _stub_snapshot(monkeypatch, {
         "date": "2026-06-11", "generated_at": "2026-06-11T15:52:00",
         "total": 1.0, "anthropic_total": 1.0, "gateway_total": 0, "apps_total": 0, "fable": 0,
-    }))
+    })
     html = db.cost_panel_html()
     assert "#agent-cost" not in html
     assert "Refreshed every 4h by" in html   # the rest of the tooltip is intact
@@ -131,13 +166,13 @@ def test_cost_panel_embeds_by_model_history_and_controls(tmp_path, monkeypatch):
     # The panel is now client-rendered (ARCH-168): it embeds the by-model history
     # as JSON plus a window/view selector, and the browser does the windowed
     # aggregation. Assert the embedded data + controls, not server-rendered $.
-    monkeypatch.setattr(db, "COST_DIR", tmp_path)
-    (tmp_path / "latest.json").write_text(json.dumps({
+    _serve_history_file(monkeypatch, tmp_path)
+    _stub_snapshot(monkeypatch, {
         "date": "2026-06-11", "generated_at": "2026-06-11T15:52:00",
         "total": 469.61, "anthropic_total": 469.48, "gateway_total": 0.06,
         "apps_total": 0.07, "fable": 318.17,
         "by_model": [{"model": "claude-fable-5", "cost": 318.17, "kind": "est"}],
-    }))
+    })
     # history rows carrying by_model are used directly (no fallback to latest)
     (tmp_path / "history.jsonl").write_text(
         json.dumps({"date": "2026-06-10", "total": 12.0, "anthropic_total": 12.0,
@@ -176,13 +211,13 @@ def test_cost_panel_has_day_stepper_on_1d(tmp_path, monkeypatch):
     # COST_HIST one calendar day at a time (client-side; the full history is
     # already embedded). The day-nav ships hidden in the static HTML; applyUrlState
     # reveals it on load now that 1d is the default (and on any later 1d click).
-    monkeypatch.setattr(db, "COST_DIR", tmp_path)
-    (tmp_path / "latest.json").write_text(json.dumps({
+    _serve_history_file(monkeypatch, tmp_path)
+    _stub_snapshot(monkeypatch, {
         "date": "2026-06-20", "generated_at": "2026-06-20T15:52:00",
         "total": 9.0, "anthropic_total": 9.0, "gateway_total": 0,
         "apps_total": 0, "fable": 0,
         "by_model": [{"model": "claude-opus-4-8", "cost": 9.0, "kind": "est"}],
-    }))
+    })
     (tmp_path / "history.jsonl").write_text(
         json.dumps({"date": "2026-06-19", "total": 5.0, "anthropic_total": 5.0,
                     "gateway_total": 0, "apps_total": 0, "fable": 0,
@@ -206,13 +241,13 @@ def test_cost_panel_has_day_stepper_on_1d(tmp_path, monkeypatch):
 def test_cost_panel_falls_back_to_latest_when_history_lacks_by_model(tmp_path, monkeypatch):
     # pre-ARCH-168 history rows hold totals but no by_model; the panel falls back
     # to a one-day series from latest.json so the breakdown still has detail.
-    monkeypatch.setattr(db, "COST_DIR", tmp_path)
-    (tmp_path / "latest.json").write_text(json.dumps({
+    _serve_history_file(monkeypatch, tmp_path)
+    _stub_snapshot(monkeypatch, {
         "date": "2026-06-11", "generated_at": "2026-06-11T15:52:00",
         "total": 9.0, "anthropic_total": 8.0, "gateway_total": 1.0,
         "apps_total": 0.0, "fable": 0.0,
         "by_model": [{"model": "claude-opus-4-8", "cost": 8.0, "kind": "est"}],
-    }))
+    })
     (tmp_path / "history.jsonl").write_text(
         json.dumps({"date": "2026-06-10", "total": 5.0, "fable": 0}) + "\n")  # no by_model
     html = db.cost_panel_html()
@@ -228,13 +263,13 @@ def _make_history_jsonl(tmp_path, rows):
 def test_spending_billed_split_subscription_is_zero(tmp_path, monkeypatch):
     """A subscription row (kind=est) must show $0 Billed; a gateway row (kind=actual)
     shows its cost as Billed. Billed total = gateway_total + apps_total."""
-    monkeypatch.setattr(db, "COST_DIR", tmp_path)
-    (tmp_path / "latest.json").write_text(json.dumps({
+    _serve_history_file(monkeypatch, tmp_path)
+    _stub_snapshot(monkeypatch, {
         "date": "2026-06-21", "generated_at": "2026-06-21T12:00:00",
         "total": 10.13, "anthropic_total": 10.0, "gateway_total": 0.10,
         "apps_total": 0.03, "fable": 0.0,
         "by_model": [],
-    }))
+    })
     _make_history_jsonl(tmp_path, [{
         "date": "2026-06-21",
         "total": 10.13, "anthropic_total": 10.0, "gateway_total": 0.10,
@@ -260,12 +295,12 @@ def test_spending_billed_split_subscription_is_zero(tmp_path, monkeypatch):
 
 def test_spending_api_rate_vs_billed_labels_on_two_columns(tmp_path, monkeypatch):
     """The breakdown table emits two cost columns (API-rate, Billed) and a footer total."""
-    monkeypatch.setattr(db, "COST_DIR", tmp_path)
-    (tmp_path / "latest.json").write_text(json.dumps({
+    _serve_history_file(monkeypatch, tmp_path)
+    _stub_snapshot(monkeypatch, {
         "date": "2026-06-21", "generated_at": "2026-06-21T12:00:00",
         "total": 5.0, "anthropic_total": 4.9, "gateway_total": 0.1,
         "apps_total": 0.0, "fable": 0.0, "by_model": [],
-    }))
+    })
     _make_history_jsonl(tmp_path, [{
         "date": "2026-06-21",
         "total": 5.0, "anthropic_total": 4.9, "gateway_total": 0.1, "apps_total": 0.0, "fable": 0.0,
@@ -299,8 +334,12 @@ def test_cp_view_tabs_have_aria_controls():
 
 
 def test_spending_tab_has_aria_controls_and_tabpanel(tmp_path, monkeypatch):
-    monkeypatch.setattr(db, "COST_DIR", tmp_path)
-    (tmp_path / "latest.json").write_text('{"date":"2026-06-21","generated_at":"2026-06-21T12:00:00","total":0,"anthropic_total":0,"gateway_total":0,"apps_total":0,"fable":0,"by_model":[]}')
+    _serve_history_file(monkeypatch, tmp_path)
+    _stub_snapshot(monkeypatch, {
+        "date": "2026-06-21", "generated_at": "2026-06-21T12:00:00",
+        "total": 0, "anthropic_total": 0, "gateway_total": 0, "apps_total": 0,
+        "fable": 0, "by_model": [],
+    })
     (tmp_path / "history.jsonl").write_text('{"date":"2026-06-21","total":0,"anthropic_total":0,"gateway_total":0,"apps_total":0,"fable":0,"by_model":[]}\n')
     html = db.cost_panel_html()
     assert 'aria-controls="cp-body"' in html
@@ -335,12 +374,9 @@ def test_cost_per_outcome_has_exclude_and_rollup(monkeypatch):
     assert 'run-AAA' in html
 
 
-def test_cost_performance_billed_split(tmp_path, monkeypatch):
+def test_cost_performance_billed_split():
     """Cost-performance aggregate: metered billing rows contribute to billedUsd;
     subscription and '—' rows contribute $0. Two-column table headers present."""
-    monkeypatch.setattr(db, "SCORECARD", tmp_path / "absent.jsonl")
-    monkeypatch.setattr(db, "JUDGE", tmp_path / "absent3.jsonl")
-
     # metered fact (gateway deepseek)
     metered_fact = {
         "product": "alpha", "agent": "coder", "model": "deepseek/deepseek-chat",
@@ -462,13 +498,43 @@ def test_overage_status_not_reported_is_none_not_good():
     assert db.overage_status({"runs_reporting": 0, "runs_in_overage": 0}) is None
 
 
-def test_load_latest_snapshot_missing_and_corrupt(tmp_path, monkeypatch):
-    monkeypatch.setattr(db, "COST_DIR", tmp_path)
+def test_load_latest_snapshot_missing_and_corrupt(monkeypatch):
+    """Reads the Library's `cost-report` Archives (CQ·181): no memory yet, a
+    memory whose blob isn't JSON, and a good one — in that order, so the
+    good read proves the fixture itself works."""
+    import library_fake
+
+    library_fake.patch(monkeypatch)
     assert db.load_latest_snapshot() == {}
-    (tmp_path / "latest.json").write_text("not json")
+
+    library_fake.seed_signal(id="sig_bad", source="agent-cost-report", kind="cost-report",
+                             actor="agent-cost-report", ingested_by="agent-cost-report",
+                             product="platform", content="not json")
     assert db.load_latest_snapshot() == {}
-    (tmp_path / "latest.json").write_text(json.dumps({"total": 1.5}))
+
+    library_fake.seed_signal(id="sig_good", source="agent-cost-report", kind="cost-report",
+                             actor="agent-cost-report", ingested_by="agent-cost-report",
+                             product="platform", content=json.dumps({"total": 1.5}))
     assert db.load_latest_snapshot() == {"total": 1.5}
+
+
+def test_load_cost_history_reads_the_newest_memory_as_jsonl(monkeypatch):
+    """The `cost-history` blob is the whole of history.jsonl (CQ·181): one
+    row per line, and only the newest memory is read."""
+    import library_fake
+
+    library_fake.patch(monkeypatch)
+    assert db._load_cost_history() == []
+
+    row = {"date": "2026-11-09", "total": 2.0, "by_model": []}
+    library_fake.seed_signal(id="sig_hist_old", source="agent-cost-report", kind="cost-history",
+                             actor="agent-cost-report", ingested_by="agent-cost-report",
+                             product="platform", content=json.dumps({"date": "2026-01-01"}) + "\n")
+    library_fake.seed_signal(id="sig_hist_new", source="agent-cost-report", kind="cost-history",
+                             actor="agent-cost-report", ingested_by="agent-cost-report",
+                             product="platform",
+                             content=json.dumps({"date": "2026-11-08"}) + "\n\n" + json.dumps(row) + "\n")
+    assert db._load_cost_history() == [{"date": "2026-11-08"}, row]
 
 
 # --- spending_freshness (owns the /spending <-> /overview stalled agreement) -
@@ -487,17 +553,16 @@ def test_spending_freshness_not_stalled_when_recent():
 
 
 def test_spending_render_shows_stalled_banner_for_an_old_snapshot(tmp_path, monkeypatch):
-    monkeypatch.setattr(db, "COST_DIR", tmp_path)
-    (tmp_path / "latest.json").write_text(json.dumps({"generated_at": "2020-01-01T00:00:00Z", "total": 1.5}))
+    _serve_history_file(monkeypatch, tmp_path)
+    _stub_snapshot(monkeypatch, {"generated_at": "2020-01-01T00:00:00Z", "total": 1.5})
     html = db.spending_render()
     assert 'class="stalled-banner"' in html
 
 
 def test_spending_render_no_stalled_banner_for_a_fresh_snapshot(tmp_path, monkeypatch):
     import orient_time
-    monkeypatch.setattr(db, "COST_DIR", tmp_path)
-    (tmp_path / "latest.json").write_text(
-        json.dumps({"generated_at": orient_time.now().isoformat(), "total": 1.5}))
+    _serve_history_file(monkeypatch, tmp_path)
+    _stub_snapshot(monkeypatch, {"generated_at": orient_time.now().isoformat(), "total": 1.5})
     html = db.spending_render()
     assert 'class="stalled-banner"' not in html
 
@@ -739,8 +804,8 @@ def test_the_live_page_reads_the_ledger_and_the_static_build_does_not(tmp_path, 
     """The scheduled `build()` writes the fallback page, and a fallback that
     needs the Library cannot stand in when the Library is down, so only the
     live render reads the ledger."""
-    monkeypatch.setattr(db, "COST_DIR", tmp_path)
-    (tmp_path / "latest.json").write_text(json.dumps({"generated_at": "2026-09-27T00:00:00Z", "total": 1.5}))
+    _serve_history_file(monkeypatch, tmp_path)
+    _stub_snapshot(monkeypatch, {"generated_at": "2026-09-27T00:00:00Z", "total": 1.5})
     monkeypatch.setattr(db.alert_policy_store, "get", lambda _k: None)
     monkeypatch.setattr(library_client, "list_ledger_entries", lambda **k: _FIXTURE)
     monkeypatch.setattr(library_client, "list_ledgers", lambda: [])
@@ -810,8 +875,8 @@ def test_spending_account_wide_panel_needs_a_whole_fleet_scope(tmp_path, monkeyp
     so there is no row to scope it by — a scoped viewer never sees it, per
     rule 1 (a fleet total must never reach a scoped viewer). A viewer whose
     scope covers every registry project still does."""
-    monkeypatch.setattr(db, "COST_DIR", tmp_path)
-    (tmp_path / "latest.json").write_text(json.dumps({"generated_at": "2026-09-27T00:00:00Z", "total": 1.5}))
+    _serve_history_file(monkeypatch, tmp_path)
+    _stub_snapshot(monkeypatch, {"generated_at": "2026-09-27T00:00:00Z", "total": 1.5})
     monkeypatch.setattr(db.alert_policy_store, "get", lambda _k: None)
     monkeypatch.setattr(library_client, "list_ledger_entries", lambda **k: [])
     monkeypatch.setattr(library_client, "list_ledgers", lambda: [])
@@ -881,3 +946,22 @@ def test_canon_product_degrades_on_an_unreadable_registry(tmp_path, monkeypatch)
     folding."""
     monkeypatch.setenv("PROJECTS_JSON", str(tmp_path / "absent.json"))
     assert db._canon_product("gamma") == "gamma"
+
+
+# --- _outcomes_in_scope (CQ·188) ---------------------------------------------
+
+
+def test_outcomes_in_scope_filters_by_the_url_repo_and_recounts():
+    snap = {"generated_at": "t", "window_days": 90, "outcome_count": 4, "outcomes": [
+        {"pr_url": "https://github.com/convivy/alpha-repo/pull/1", "product": "other-name"},
+        {"pr_url": "https://github.com/convivy/beta-repo/pull/2", "product": "alpha-repo"},
+        {"pr_url": "", "product": "alpha-repo"},
+        {"product": "alpha-repo"},
+    ]}
+    kept = db._outcomes_in_scope(snap, frozenset({"alpha-repo"}))
+    assert [r["product"] for r in kept["outcomes"]] == ["other-name"]
+    assert kept["outcome_count"] == 1
+    assert kept["generated_at"] == "t" and kept["window_days"] == 90
+    # The empty set is what an unreadable registry answers, and it shows nothing.
+    assert db._outcomes_in_scope(snap, frozenset())["outcomes"] == []
+    assert db._outcomes_in_scope(snap, None) is snap

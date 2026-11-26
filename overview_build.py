@@ -298,8 +298,10 @@ def _kb_section(_scope=frozenset(), _whole_fleet=True) -> str:
     eval runs over the whole KB corpus, with no per-project recall to show
     instead. `_build_body` only calls this for a whole-fleet viewer.
     """
-    # `load_eval` returns None, not {}, when the file is absent or unparseable
-    # — its own `dict | None`, and the case this branch exists for. Coalescing
+    # `load_eval` returns None, not {}, when the Library has recorded no
+    # kb-eval report — its own `dict | None`, and the case this branch exists
+    # for. A Library failure or an unparseable report raises instead, which
+    # `_safe_section` renders as "Could not load", the right state for it. Coalescing
     # here rather than trusting the call: without it `.get` raises, and
     # `_safe_section` turns the intended "no eval yet" empty state into "Could
     # not load KB Retrieval data", rendering an absent feed as a broken one.

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3.11
 """warrant_build.py — the /warrant dashboard: did agent-merged work deserve to
-exist? (ARCH-309). The spurious-work axis, sibling to /security. Reads the rollup
-that agent-platform `warrant-scorecard` writes to
-~/Convivy/agent-runs/scorecard/warrant-report.json and emits a self-contained
+exist? (ARCH-309). The spurious-work axis, sibling to /security. Reads the
+newest `warrant-report` memory the Bosun's agent-platform `warrant-scorecard`
+records in the Archives (CQ-183, same bytes as the agent-runs/scorecard/
+warrant-report.json file it replaced) and emits a self-contained
 site/warrant.html. Full-tier only (server.py FULL_ONLY).
 
 A hallucinated-but-correct PR (an agent invents a need from data, builds it, it
@@ -12,26 +13,29 @@ revert, classified by reason: `unwarranted` (the change shouldn't have existed �
 the headline spurious-work rate) vs `bug` (a quality-escape) vs others."""
 from __future__ import annotations
 
-import json
 from html import escape
-from pathlib import Path
 
 import crew_registry
 import design_system as ds
+import library_client
 import orient_time
 from paths import STATE_ROOT
 
 OUT = STATE_ROOT / "site"
-DATA_PATH = Path.home() / "Convivy" / "agent-runs" / "scorecard" / "warrant-report.json"
+
+MEMORY_KIND = "warrant-report"
 
 
 def load() -> dict:
-    if DATA_PATH.exists():
-        try:
-            return json.loads(DATA_PATH.read_text())
-        except json.JSONDecodeError:
-            pass
-    return {"generated_at": "", "window_days": None, "overall": {}, "by_model": {}, "by_repo": {}}
+    """The newest `warrant-report` memory, or the same empty default as a
+    report that has never run. Raises on a Library failure
+    (`library_client.LIBRARY_READ_ERRORS`), as every other read in
+    `library_client` does — `live_html` is where that becomes the
+    "unavailable" page rather than this shape."""
+    data = library_client.latest_platform_report(MEMORY_KIND)
+    if data is None:
+        return {"generated_at": "", "window_days": None, "overall": {}, "by_model": {}, "by_repo": {}}
+    return data
 
 
 # agent-platform's the warrant-scorecard job's plist runs this harvest daily at
@@ -203,10 +207,29 @@ def render(data: dict, scope: frozenset[str] = frozenset(), whole_fleet: bool = 
 
 
 def live_html(scope: frozenset[str] = frozenset(), whole_fleet: bool = True) -> str:
-    """Render /warrant from the current warrant-report.json at request time
-    (ARCH-182), restricted to `scope` (E19·4, issue_01M35K5JQ7Z7MHYZGWRSB5F85M).
-    Cheap: one JSON read. `warrant-scorecard` stays the data producer."""
-    return render(load(), scope, whole_fleet)
+    """Render /warrant from the newest recorded warrant-report memory at
+    request time (ARCH-182), restricted to `scope` (E19·4,
+    issue_01M35K5JQ7Z7MHYZGWRSB5F85M). `warrant-scorecard` stays the data
+    producer.
+
+    A Library outage (`library_client.LIBRARY_READ_ERRORS`) renders the
+    distinct "unavailable" page rather than the empty state, which would
+    read as the harvester never having run; any other exception is a bug and
+    is left to propagate to `server.py`'s own static-fallback catch."""
+    try:
+        data = load()
+    except library_client.LIBRARY_READ_ERRORS:
+        return _unavailable_html()
+    return render(data, scope, whole_fleet)
+
+
+def _unavailable_html() -> str:
+    """/warrant's own "unavailable" render (E23): a Library outage must
+    read distinctly from "no warrant-scorecard data yet" — see `live_html`."""
+    body = ('<div class="page-head"><h1>Warrant</h1></div>'
+           + ds.error_state("Warrant is unavailable — the Library could not be reached."))
+    return ds.page_shell(title="warrant", nav_html=ds.nav_component("/warrant", "full"),
+                         body=body, extra_css=_PAGE_CSS)
 
 
 def main() -> None:

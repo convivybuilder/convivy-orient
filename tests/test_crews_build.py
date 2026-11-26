@@ -1,23 +1,23 @@
 """Tests for the Crews page (/crews, issue_01M08YM8MTNSTAEG1NV7E2GYRV).
 
-All four data sources are monkeypatched: this page never talks to GitHub
-itself (unlike project_build/merge_queue_build), it reads the Library live
-(issue items, leases — via library_client) and local files (cost, via
-chart_house_build's rollup) and roster_build's own in-repo data. Same
-seam-testing shape as test_chart_house_build.py.
+All data sources are monkeypatched: this page never talks to GitHub itself
+(unlike project_build/merge_queue_build), it reads the Library live (issue
+items, leases, finished-run records — all via library_client) and
+roster_build's own in-repo data. Same seam-testing shape as
+test_chart_house_build.py.
 
-The sessions/runs section (issue_01M15C5W1GFGC81CW7YNCB0CP9) reads local
-files under `~/Convivy/agent-runs` directly — the `_empty_agent_runs`
-autouse fixture below points `cr.AGENT_RUNS_ROOT` at a private, empty tmp
-directory for every test in this file, so nothing here can read (or flake
-against) the real corpus on this machine. Tests that need run/session data
-build fixture directories under that same root explicitly.
-"""
+The run-history section (issue_01M15C5W1GFGC81CW7YNCB0CP9, widened to the
+Library by CQ·153) reads finished-run records through
+`library_client.list_finished_runs`, stubbed per-test via `_patch_sources`'s
+`finished_runs`/`finished_runs_raises` — nothing here reads or writes
+`~/Convivy/agent-runs`."""
 from __future__ import annotations
 
 import datetime as dt
 import json
+import pathlib
 import re
+import urllib.error
 
 import pytest
 
@@ -25,47 +25,28 @@ import crews_build as cr
 import library_client as lc
 
 
-@pytest.fixture(autouse=True)
-def _empty_agent_runs(monkeypatch, tmp_path):
-    monkeypatch.setattr(cr, "AGENT_RUNS_ROOT", tmp_path / "agent-runs")
-
-
-def _write_run(root, date, run_id, *, agent="orient-coder", task="a task", label=None,
-               started_at="2026-08-29T12:00:00Z", ended_at="2026-08-29T12:30:00Z",
-               repo="convivy-orient", model_resolved="claude-sonnet-5",
-               co_session="sess-1", cost_usd=1.0, outcome=None, no_cost=False,
-               no_outcome=False):
-    """One fixture run directory: meta.json always, cost.json/outcome.json
-    unless explicitly withheld (`no_cost`/`no_outcome`) — matching how an
-    in-flight run has neither file yet."""
-    d = root / date / run_id
-    d.mkdir(parents=True)
-    (d / "meta.json").write_text(json.dumps({
-        "run_id": run_id, "agent": agent, "task": task, "label": label,
-        "started_at": started_at, "ended_at": ended_at, "repo": repo,
-        "model_resolved": model_resolved, "co_session": co_session,
-    }))
-    if not no_cost and ended_at is not None:
-        (d / "cost.json").write_text(json.dumps({"usd": cost_usd}))
-    if not no_outcome and ended_at is not None:
-        (d / "outcome.json").write_text(json.dumps(outcome or {
-            "exit_status": "completed", "files_modified": [], "prs_opened": [],
-        }))
-    return d
-
-
-def _write_session(root, date, session_id, *, started_at="2026-08-29T11:55:00Z",
-                   heartbeat_at="2026-08-29T12:35:00Z", cwd=None, model=""):
-    d = root / date / f"co-{session_id}"
-    d.mkdir(parents=True)
-    (d / "meta.json").write_text(json.dumps({
-        "kind": "co-session", "session_id": session_id, "started_at": started_at,
-        "heartbeat_at": heartbeat_at,
-        "cwd": cwd or str(cr.CONVIVY_ROOT / "convivy-orient"),
-        "product": "convivy-orient", "model": model,
-        "transcript_path": "/x.jsonl", "ppid": 1,
-    }))
-    return d
+def _finished_run(run_id, *, product="convivy-orient", repo="convivy-orient",
+                  agent="orient-coder", purpose="build", work_item=None, crew=None,
+                  started_at=dt.datetime(2026, 8, 29, 12, 0, 0),
+                  ended_at=dt.datetime(2026, 8, 29, 12, 30, 0),
+                  duration_s=None, model="claude-sonnet-5",
+                  model_resolved="claude-sonnet-5", cost_usd=1.0,
+                  exit_status="completed", produced_at=None, trial=None):
+    """A `FinishedRun` fixture — every field `_finished_run_view` reads.
+    `started_at`/`ended_at`/`duration_s`/`crew`/`purpose`/`trial` default to
+    the post-#1107 shape; pass them `None` for a pre-#1107 record."""
+    cost = None if cost_usd is None else lc.FinishedRunCost(
+        usd=cost_usd, tokens=None, by_model=None)
+    outcome = None if exit_status is None else {
+        "exit_status": exit_status, "terminal_reason": None}
+    at = produced_at or started_at or dt.datetime(2026, 8, 29, 12, 0, 0)
+    return lc.FinishedRun(
+        signal_id=f"res_{run_id}", product=product, run=run_id, persona=agent, repo=repo,
+        work_item=work_item, model=model, cost=cost, outcome=outcome,
+        produced_at=produced_at or started_at, ingested_at=at,
+        model_resolved=model_resolved, exit_status=exit_status,
+        crew=crew, purpose=purpose, started_at=started_at, ended_at=ended_at,
+        duration_s=duration_s, trial=trial)
 
 
 def _item(id_, product, state, pr_url=None, prerequisites=None):
@@ -348,11 +329,11 @@ def test_roster_counts_renders_agent_platform_as_bosun(monkeypatch):
 
 def test_roster_counts_leaves_an_unmapped_crews_label_alone(monkeypatch):
     fake_roster = {"projects": [
-        {"slug": "delta-backend", "label": "Delta Backend", "repo": "/x", "lanes": []},
+        {"slug": "zeta-crew", "label": "Zeta Crew", "repo": "/x", "lanes": []},
     ], "autonomous": []}
     monkeypatch.setattr(cr.roster_build, "load_roster", lambda: fake_roster)
     counts = cr._roster_counts(frozenset(), True)
-    assert counts["delta-backend"]["label"] == "Delta Backend"
+    assert counts["zeta-crew"]["label"] == "Zeta Crew"
 
 
 # --- scope (E19·4, issue_01M35K5JQ7Z7MHYZGWRSB5F85M): a crew whose repo is --
@@ -498,8 +479,23 @@ def _live_runs_result(runs=None, *, available=True, reason=None, generated_at=No
                              count=len(runs or []))
 
 
+def _live_sessions_result(sessions=None, *, available=True, reason=None, generated_at=None):
+    return lc.LiveSessionsResult(sessions=sessions or [], available=available,
+                                 reason=reason, generated_at=generated_at)
+
+
+def _session(*, session="co-alpha", crew="alpha", state="working", alive=True,
+             progressing=True, last_event_age=30.0, ctx_pct=42.0, agent_run_count=0,
+             text="building the thing", stale=False):
+    return lc.LiveSessionRecord(
+        session=session, crew=crew, state=state, alive=alive, progressing=progressing,
+        last_event_age=last_event_age, ctx_pct=ctx_pct, agent_run_count=agent_run_count,
+        working_on_text=text, working_on_age=10.0, working_on_stale=stale)
+
+
 def _patch_sources(monkeypatch, *, roster=None, items=None, leases=None, policy=None,
-                   cost=None, refusals=None, live_runs=None):
+                   cost=None, refusals=None, live_runs=None, live_sessions=None,
+                   finished_runs=None, finished_runs_raises=False):
     monkeypatch.setattr(cr.roster_build, "load_roster",
                         lambda: roster or {"projects": [], "autonomous": []})
     monkeypatch.setattr(cr.library_client, "list_issue_items", lambda: items or [])
@@ -509,7 +505,24 @@ def _patch_sources(monkeypatch, *, roster=None, items=None, leases=None, policy=
                         lambda **k: refusals or [])
     monkeypatch.setattr(cr.library_client, "list_live_runs",
                         lambda: live_runs if live_runs is not None else _live_runs_result())
+    monkeypatch.setattr(cr.library_client, "list_live_sessions",
+                        lambda: live_sessions if live_sessions is not None
+                        else _live_sessions_result())
     monkeypatch.setattr(cr.ch, "_cost_rollup", lambda: cost or {})
+
+    def _fake_finished_runs(since, until=None, *, repo=None):
+        if finished_runs_raises:
+            raise urllib.error.URLError("Library unreachable")
+        out = []
+        for r in finished_runs or []:
+            if repo is not None and r.repo not in ([repo] if isinstance(repo, str) else repo):
+                continue
+            ts = r.produced_at
+            if ts is not None and not (since <= ts <= (until or dt.datetime.max)):
+                continue
+            out.append(r)
+        return out
+    monkeypatch.setattr(cr.library_client, "list_finished_runs", _fake_finished_runs)
 
 
 def test_live_html_renders_a_row_per_roster_crew(monkeypatch):
@@ -532,14 +545,14 @@ def test_live_html_links_a_crew_that_is_also_a_known_project(monkeypatch):
 
 
 def test_live_html_does_not_link_a_crew_with_no_project_page(monkeypatch):
-    # e.g. "delta-backend" — a real dispatchable crew per roster discovery,
-    # but not one of project_build.known_projects()'s names.
-    roster = {"projects": [{"slug": "delta-backend", "label": "Delta Backend",
+    # A dispatchable crew per roster discovery, but no repo in the registry and
+    # none of project_build.known_projects()'s names.
+    roster = {"projects": [{"slug": "unregistered-crew", "label": "Unregistered Crew",
                            "repo": "/x", "lanes": []}], "autonomous": []}
     _patch_sources(monkeypatch, roster=roster)
     html = cr.live_html(frozenset(), True)
-    assert 'href="/projects/delta-backend"' not in html
-    assert "Delta Backend" in html
+    assert 'href="/projects/unregistered-crew"' not in html
+    assert "Unregistered Crew" in html
 
 
 def test_live_html_defers_nothing_and_names_no_missing_library_route(monkeypatch):
@@ -905,36 +918,7 @@ def test_a_hostile_requester_name_cannot_break_out_of_the_collision_line(
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html
 
 
-# --- sessions and runs (issue_01M15C5W1GFGC81CW7YNCB0CP9) -------------------
-#
-# _empty_agent_runs (module-level autouse fixture) already points
-# cr.AGENT_RUNS_ROOT at a private tmp_path root for every test below.
-
-
-def _today():
-    return dt.datetime.now(dt.timezone.utc).date().isoformat()
-
-
-# --- _date_dirs: bounded to exactly the window asked for --------------------
-
-
-def test_date_dirs_only_opens_days_inside_the_window(tmp_path):
-    root = tmp_path / "agent-runs"
-    since = dt.date(2026, 8, 27)
-    until = dt.date(2026, 8, 29)
-    for d in ("2026-08-26", "2026-08-27", "2026-08-28", "2026-08-29", "2026-08-30"):
-        (root / d).mkdir(parents=True)
-    dirs = cr._date_dirs(since, until)
-    assert [p.name for p in dirs] == ["2026-08-27", "2026-08-28", "2026-08-29"]
-
-
-def test_date_dirs_skips_a_day_with_no_directory_on_disk(tmp_path):
-    root = tmp_path / "agent-runs"
-    (root / "2026-08-27").mkdir(parents=True)
-    # 2026-08-28 deliberately absent
-    (root / "2026-08-29").mkdir(parents=True)
-    dirs = cr._date_dirs(dt.date(2026, 8, 27), dt.date(2026, 8, 29))
-    assert [p.name for p in dirs] == ["2026-08-27", "2026-08-29"]
+# --- sessions and runs (issue_01M15C5W1GFGC81CW7YNCB0CP9, CQ·153) -----------
 
 
 # --- resolve_window -----------------------------------------------------
@@ -992,11 +976,20 @@ def test_resolve_window_does_not_raise_on_date_max_as_to():
     assert is_custom is True
 
 
-def test_date_dirs_does_not_raise_when_until_is_date_max():
-    # The loop's `d += timedelta(days=1)` used to overflow past date.max on
-    # the final iteration.
-    dirs = cr._date_dirs(dt.date.max, dt.date.max)
-    assert dirs == []
+def test_window_to_datetimes_does_not_raise_on_date_min_or_date_max():
+    # `dt.datetime.combine` on `date.min`/`date.max` used to risk the same
+    # boundary overflow the old day-by-day `_date_dirs` walk needed its own
+    # guard for.
+    since, until = cr._window_to_datetimes(dt.date.min, dt.date.min)
+    assert since == dt.datetime.min
+    since, until = cr._window_to_datetimes(dt.date.max, dt.date.max)
+    assert until.date() == dt.date.max
+
+
+def test_window_to_datetimes_covers_the_until_day_through_its_last_microsecond():
+    since, until = cr._window_to_datetimes(dt.date(2026, 8, 1), dt.date(2026, 8, 3))
+    assert since == dt.datetime(2026, 8, 1, 0, 0, 0)
+    assert until == dt.datetime(2026, 8, 3, 23, 59, 59, 999999)
 
 
 def test_runs_html_does_not_500_on_boundary_to_dates(monkeypatch):
@@ -1017,6 +1010,16 @@ def test_elapsed_seconds_between_two_iso_timestamps():
 
 def test_elapsed_seconds_is_none_on_unparseable_input():
     assert cr._elapsed_seconds(None, "2026-08-29T12:30:00Z") is None
+
+
+def test_elapsed_seconds_between_two_naive_utc_datetimes_needs_assume_utc():
+    """`library_client`'s naive-UTC datetimes (the current shape for a
+    finished or live run's timestamps) need `assume_utc=True`, exactly as
+    `orient_time.to_mst`'s own docstring describes — the ISO-string tests
+    above don't need it because the string already carries its own offset."""
+    start = dt.datetime(2026, 8, 29, 12, 0, 0)
+    end = dt.datetime(2026, 8, 29, 12, 30, 0)
+    assert cr._elapsed_seconds(start, end, assume_utc=True) == 1800.0
 
 
 def test_fmt_duration_shapes():
@@ -1079,41 +1082,16 @@ def test_clippable_of_falsy_input_is_an_em_dash():
     assert cr._clippable("") == "—"
 
 
-# --- _session_crew_and_role: cwd is what separates the two populations ------
-
-
-def test_session_crew_and_role_dispatched_agent_worktree():
-    cwd = str(cr.WORKTREES_ROOT / "convivy-orient.orient-coder-do-a-thing")
-    assert cr._session_crew_and_role(cwd) == ("convivy-orient", "dispatched")
-
-
-def test_session_crew_and_role_human_primary_checkout():
-    cwd = str(cr.CONVIVY_ROOT / "alpha")
-    assert cr._session_crew_and_role(cwd) == ("alpha", "human")
-
-
-def test_session_crew_and_role_neither_shape():
-    assert cr._session_crew_and_role("/") == (None, "other")
-    assert cr._session_crew_and_role(None) == (None, "other")
-
-
 # --- _outcome_summary ----------------------------------------------------
 
 
 def test_outcome_summary_in_flight_is_running_never_unknown():
     assert cr._outcome_summary(None, in_flight=True) == "running"
-    assert cr._outcome_summary({"exit_status": "completed"}, in_flight=True) == "running"
+    assert cr._outcome_summary("completed", in_flight=True) == "running"
 
 
-def test_outcome_summary_names_the_gap_when_outcome_json_never_arrived():
+def test_outcome_summary_names_the_gap_when_no_exit_status_is_recorded():
     assert cr._outcome_summary(None, in_flight=False) == "no outcome recorded"
-
-
-def test_outcome_summary_reports_status_and_counts():
-    out = cr._outcome_summary(
-        {"exit_status": "completed", "files_modified": ["a.py", "b.py"], "prs_opened": [1]},
-        in_flight=False)
-    assert out == "completed · 1 PR · 2 files"
 
 
 @pytest.mark.parametrize("status,label", [
@@ -1133,29 +1111,23 @@ def test_outcome_summary_reports_status_and_counts():
 def test_outcome_summary_renders_every_exit_status_readably(status, label):
     """All ten of VALID_EXIT_STATUSES (agent-platform telemetry.py) — `running`
     is covered separately above since it never reaches _EXIT_LABELS."""
-    out = cr._outcome_summary({"exit_status": status}, in_flight=False)
-    assert out == label
+    assert cr._outcome_summary(status, in_flight=False) == label
 
 
 def test_outcome_summary_falls_back_to_the_raw_name_for_an_unknown_status():
-    out = cr._outcome_summary({"exit_status": "some_future_status"}, in_flight=False)
-    assert out == "some_future_status"
+    assert cr._outcome_summary("some_future_status", in_flight=False) == "some_future_status"
 
 
-# --- _run_view: the six fields, plus in-flight handling ---------------------
+# --- _finished_run_view / _live_run_view: a run's row, finished or live ----
 
 
-def test_run_view_of_a_finished_run(tmp_path):
-    root = tmp_path / "agent-runs"
-    d = _write_run(root, "2026-08-29", "run-x1", agent="del-coder", label="ship-it",
-                   started_at="2026-08-29T12:00:00Z", ended_at="2026-08-29T12:30:00Z",
-                   cost_usd=4.5)
-    run = {"meta": json.loads((d / "meta.json").read_text()),
-          "cost": json.loads((d / "cost.json").read_text()),
-          "outcome": json.loads((d / "outcome.json").read_text())}
-    rv = cr._run_view(run, {})
+def test_finished_run_view_of_a_finished_run():
+    fr = _finished_run("run-x1", agent="del-coder", purpose="build",
+                       work_item="issue_0001", cost_usd=4.5)
+    rv = cr._finished_run_view(fr)
     assert rv["agent"] == "del-coder"
-    assert rv["label"] == "ship-it"
+    assert rv["purpose"] == "build"
+    assert rv["work_item"] == "issue_0001"
     assert rv["in_flight"] is False
     assert rv["duration_s"] == 1800.0
     assert rv["model"] == "claude-sonnet-5"
@@ -1164,154 +1136,183 @@ def test_run_view_of_a_finished_run(tmp_path):
     assert rv["outcome_text"] == "completed"
 
 
-def test_run_view_of_an_in_flight_run_has_no_cost_or_outcome_yet(tmp_path):
-    root = tmp_path / "agent-runs"
-    d = _write_run(root, "2026-08-29", "run-x2", ended_at=None, no_cost=True, no_outcome=True)
-    run = {"meta": json.loads((d / "meta.json").read_text()), "cost": None, "outcome": None}
-    rv = cr._run_view(run, {})
+def test_finished_run_view_falls_back_to_duration_from_timestamps_when_duration_s_is_absent():
+    fr = _finished_run("run-x1", started_at=dt.datetime(2026, 8, 29, 12, 0, 0),
+                       ended_at=dt.datetime(2026, 8, 29, 12, 30, 0), duration_s=None)
+    assert cr._finished_run_view(fr)["duration_s"] == 1800.0
+
+
+def test_finished_run_view_prefers_duration_s_when_both_are_present():
+    fr = _finished_run("run-x1", started_at=dt.datetime(2026, 8, 29, 12, 0, 0),
+                       ended_at=dt.datetime(2026, 8, 29, 12, 30, 0), duration_s=999.0)
+    assert cr._finished_run_view(fr)["duration_s"] == 999.0
+
+
+def test_finished_run_view_of_a_pre_1107_record_is_not_recorded_not_dropped():
+    """A record written before agent-platform#1107 carries none of
+    crew/purpose/started_at/ended_at/duration_s — rendered as "not recorded"
+    or an em dash, never a dropped run, with `produced_at` standing in for
+    the missing `started_at`."""
+    produced = dt.datetime(2026, 8, 29, 12, 0, 0)
+    fr = _finished_run("run-old", crew=None, purpose=None, started_at=None,
+                       ended_at=None, duration_s=None, produced_at=produced)
+    rv = cr._finished_run_view(fr)
+    assert rv["crew"] is None
+    assert rv["purpose"] is None
+    assert rv["started_at"] == produced
+    assert rv["duration_s"] is None
+    html = cr._run_row_html(rv)
+    assert "—" in html  # the duration cell, never a dropped row
+
+
+def test_finished_run_view_model_resolved_wins_over_model_which_wins_over_em_dash():
+    assert cr._finished_run_view(_finished_run(
+        "r1", model="claude-opus-5-5", model_resolved="claude-sonnet-5"))["model"] == "claude-sonnet-5"
+    assert cr._finished_run_view(_finished_run(
+        "r1", model="claude-opus-5-5", model_resolved=None))["model"] == "claude-opus-5-5"
+    assert cr._finished_run_view(_finished_run(
+        "r1", model=None, model_resolved=None))["model"] == "—"
+
+
+def test_live_run_view_of_a_running_run_has_no_cost_or_outcome_yet():
+    run = lc.LiveRunRecord(run_id="run-live-1", agent="a", task="t",
+                           started_at=dt.datetime(2026, 8, 29, 12, 0, 0), repo="alpha",
+                           worktree="/x", pid=1, parent_run=None, holds=[])
+    rv = cr._live_run_view(run, dt.datetime(2026, 8, 29, 12, 5, 0))
     assert rv["in_flight"] is True
     assert rv["cost_known"] is False
     assert rv["outcome_text"] == "running"
-    assert rv["duration_s"] is not None  # elapsed-so-far, not None
+    assert rv["duration_s"] == pytest.approx(300.0)
 
 
-def test_run_view_carries_task_and_label_raw_and_unclipped():
-    """Clipping and the task-over-label display preference are
-    `_dispatched_for_html`'s job now, not `_run_view`'s — see the tests
-    below for that behavior end to end."""
-    run = {"meta": {"run_id": "r1", "agent": "coder", "task": "x" * 200, "label": None,
-                    "started_at": None, "ended_at": None, "repo": "alpha",
-                    "model_resolved": "m", "co_session": None},
-          "cost": None, "outcome": None}
-    rv = cr._run_view(run, {})
-    assert rv["task"] == "x" * 200
-    assert rv["label"] is None
+# --- _dispatched_for_html: purpose/work-item for a finished run, the live --
+# --- register's raw task for a still-running one, an em dash for neither ---
 
 
-# --- _dispatched_for_html: the task wins over the label ("dispatched for" --
-# --- used to show a terse dispatcher slug like "rev-170" even when the -----
-# --- readable task sentence was also available; counted against the live --
-# --- corpus 2026-09-01..2026-09-02: label is never the only source) --------
-
-
-def test_dispatched_for_shows_the_task_as_primary_when_both_exist():
-    rv = {"task": "Round-3 security re-review of PR #475", "label": "rev-170"}
+def test_dispatched_for_shows_purpose_and_links_the_work_item():
+    rv = {"task": None, "purpose": "build", "work_item": "issue_0001"}
     html = cr._dispatched_for_html(rv)
-    assert "Round-3 security re-review of PR #475" in html
-    assert "rev-170" in html  # kept as the secondary handle, not thrown away
+    assert "build" in html
+    assert 'href="/engineering/issues/issue_0001"' in html
+    assert "issue_0001" in html
 
 
-def test_dispatched_for_falls_back_to_the_label_when_there_is_no_task():
-    rv = {"task": None, "label": "rev-170"}
-    html = cr._dispatched_for_html(rv)
-    assert "rev-170" in html
+def test_dispatched_for_shows_purpose_alone_when_there_is_no_work_item():
+    html = cr._dispatched_for_html({"task": None, "purpose": "build", "work_item": None})
+    assert "build" in html
+    assert "/engineering/issues/" not in html
 
 
-def test_dispatched_for_is_an_em_dash_when_neither_exists():
-    assert "—" in cr._dispatched_for_html({"task": None, "label": None})
+def test_dispatched_for_falls_back_to_the_live_task_when_set():
+    """The live register's raw task wins when it's the only thing on the
+    row — the one case `task` is ever set is a still-running run with no
+    finished record yet."""
+    rv = {"task": "Round-3 security re-review of PR #475", "purpose": None, "work_item": None}
+    assert "Round-3 security re-review of PR #475" in cr._dispatched_for_html(rv)
 
 
-def test_run_view_joins_to_its_session_when_the_session_resolves():
-    session = {"cwd": str(cr.CONVIVY_ROOT / "alpha"), "started_at": "x", "model": "m"}
-    run = {"meta": {"run_id": "r1", "agent": "a", "task": "t", "label": None,
-                    "started_at": None, "ended_at": None, "repo": "alpha",
-                    "model_resolved": "m", "co_session": "sess-9"},
-          "cost": None, "outcome": None}
-    rv = cr._run_view(run, {"sess-9": session})
-    assert rv["session"] is session
-    assert rv["session_id"] == "sess-9"
+def test_dispatched_for_is_an_em_dash_when_nothing_is_set():
+    rv = {"task": None, "purpose": None, "work_item": None}
+    assert "—" in cr._dispatched_for_html(rv)
 
 
-def test_run_view_session_is_none_when_the_join_does_not_resolve():
-    run = {"meta": {"run_id": "r1", "agent": "a", "task": "t", "label": None,
-                    "started_at": None, "ended_at": None, "repo": "alpha",
-                    "model_resolved": "m", "co_session": "sess-missing"},
-          "cost": None, "outcome": None}
-    rv = cr._run_view(run, {})
-    assert rv["session"] is None
-    assert rv["session_id"] == "sess-missing"
+def test_dispatched_for_escapes_work_item_and_quotes_the_href():
+    nasty = 'issue"><script>alert(1)</script>'
+    html = cr._dispatched_for_html({"task": None, "purpose": "build", "work_item": nasty})
+    assert "<script>alert(1)</script>" not in html
+    assert "&lt;script&gt;" in html
 
 
-# --- _group_runs_by_crew: repo is authoritative, newest first --------------
+# --- _runs_by_crew: finished + live, merged by run id, repo-attributed, ----
+# --- newest first ------------------------------------------------------------
 
 
-def test_group_runs_by_crew_uses_the_runs_own_repo_field(tmp_path):
-    root = tmp_path / "agent-runs"
-    _write_run(root, "2026-08-29", "run-a", repo="alpha",
-              started_at="2026-08-29T10:00:00Z", ended_at="2026-08-29T10:10:00Z")
-    _write_run(root, "2026-08-29", "run-b", repo="delta",
-              started_at="2026-08-29T11:00:00Z", ended_at="2026-08-29T11:10:00Z")
-    date_dirs = cr._date_dirs(dt.date(2026, 8, 29), dt.date(2026, 8, 29))
-    runs = cr._load_run_records(date_dirs)
-    grouped = cr._group_runs_by_crew(runs, {})
+def test_runs_by_crew_groups_finished_runs_by_their_own_repo_field():
+    finished = [_finished_run("run-a", repo="alpha"), _finished_run("run-b", repo="delta")]
+    grouped = cr._runs_by_crew(finished, [], frozenset(), dt.datetime(2026, 8, 29))
     assert set(grouped) == {"alpha", "delta"}
     assert len(grouped["alpha"]) == 1
 
 
-def test_group_runs_by_crew_sorts_newest_first(tmp_path):
-    root = tmp_path / "agent-runs"
-    _write_run(root, "2026-08-29", "run-early", repo="alpha",
-              started_at="2026-08-29T09:00:00Z", ended_at="2026-08-29T09:10:00Z")
-    _write_run(root, "2026-08-29", "run-late", repo="alpha",
-              started_at="2026-08-29T15:00:00Z", ended_at="2026-08-29T15:10:00Z")
-    date_dirs = cr._date_dirs(dt.date(2026, 8, 29), dt.date(2026, 8, 29))
-    runs = cr._load_run_records(date_dirs)
-    grouped = cr._group_runs_by_crew(runs, {})
+def test_runs_by_crew_sorts_newest_first():
+    early = _finished_run("run-early", repo="alpha",
+                          started_at=dt.datetime(2026, 8, 29, 9, 0, 0),
+                          ended_at=dt.datetime(2026, 8, 29, 9, 10, 0))
+    late = _finished_run("run-late", repo="alpha",
+                         started_at=dt.datetime(2026, 8, 29, 15, 0, 0),
+                         ended_at=dt.datetime(2026, 8, 29, 15, 10, 0))
+    grouped = cr._runs_by_crew([early, late], [], frozenset(), dt.datetime(2026, 8, 29))
     assert [rv["run_id"] for rv in grouped["alpha"]] == ["run-late", "run-early"]
 
 
-def test_group_runs_by_crew_drops_a_run_with_no_repo(tmp_path):
-    root = tmp_path / "agent-runs"
-    d = root / "2026-08-29" / "run-norepo"
-    d.mkdir(parents=True)
-    (d / "meta.json").write_text(json.dumps({
-        "run_id": "run-norepo", "agent": "a", "task": "t", "label": None,
-        "started_at": "2026-08-29T10:00:00Z", "ended_at": "2026-08-29T10:10:00Z",
-        "repo": None, "model_resolved": "m", "co_session": None,
-    }))
-    date_dirs = cr._date_dirs(dt.date(2026, 8, 29), dt.date(2026, 8, 29))
-    runs = cr._load_run_records(date_dirs)
-    grouped = cr._group_runs_by_crew(runs, {})
+def test_runs_by_crew_drops_a_finished_run_with_no_repo():
+    grouped = cr._runs_by_crew([_finished_run("run-norepo", repo=None)], [], frozenset(),
+                               dt.datetime(2026, 8, 29))
     assert grouped == {}
 
 
+def test_runs_by_crew_includes_a_live_run_with_no_finished_record():
+    live = lc.LiveRunRecord(run_id="run-live-1", agent="a", task="t",
+                            started_at=dt.datetime(2026, 8, 29, 12, 0, 0), repo="alpha",
+                            worktree="/x", pid=1, parent_run=None, holds=[])
+    grouped = cr._runs_by_crew([], [live], frozenset(), dt.datetime(2026, 8, 29, 12, 5, 0))
+    assert [rv["run_id"] for rv in grouped["alpha"]] == ["run-live-1"]
+    assert grouped["alpha"][0]["in_flight"] is True
+
+
+def test_runs_by_crew_excludes_a_live_run_already_finished():
+    """A run present in BOTH the live register and the finished records
+    appears exactly once — from the finished side."""
+    finished = _finished_run("run-1", repo="alpha")
+    live = lc.LiveRunRecord(run_id="run-1", agent="a", task="t",
+                            started_at=dt.datetime(2026, 8, 29, 12, 0, 0), repo="alpha",
+                            worktree="/x", pid=1, parent_run=None, holds=[])
+    grouped = cr._runs_by_crew([finished], [live], frozenset({"run-1"}), dt.datetime(2026, 8, 29))
+    assert len(grouped["alpha"]) == 1
+    assert grouped["alpha"][0]["in_flight"] is False
+
+
+def test_live_runs_by_crew_excludes_a_run_already_finished():
+    live = lc.LiveRunRecord(run_id="run-1", agent="a", task="t", started_at=None,
+                            repo="alpha", worktree="/x", pid=1, parent_run=None, holds=[])
+    assert cr._live_runs_by_crew([live], frozenset({"run-1"})) == {}
+    assert cr._live_runs_by_crew([live], frozenset()) == {"alpha": [live]}
+
+
 # --- _last_activity_by_crew: the max of three signals, never a liveness ----
-# --- check (that's `heartbeat_at`'s wrong use — see the function's own -----
+# --- check (that's `last_event_age`'s right use — see the function's own ---
 # --- docstring) --------------------------------------------------------------
 
 
 def test_last_activity_by_crew_a_live_run_counts_as_activity_now():
     now = cr.orient_time.to_mst("2026-09-02T20:00:00Z")
     out = cr._last_activity_by_crew(
-        ["alpha"], live_runs_by_crew={"alpha": [object()]}, runs_by_crew={},
-        sessions_by_crew={}, now=now)
+        ["alpha"], live_runs_by_crew={"alpha": [object()]}, runs_by_crew={}, now=now)
     assert out["alpha"] == now
 
 
-def test_last_activity_by_crew_uses_the_newest_local_run_record():
+def test_last_activity_by_crew_uses_the_newest_finished_runs_activity_at():
     now = cr.orient_time.to_mst("2026-09-02T20:00:00Z")
     runs_by_crew = {"alpha": [
-        {"started_at": "2026-09-02T10:00:00Z", "ended_at": "2026-09-02T10:30:00Z"},
-        {"started_at": "2026-09-02T09:00:00Z", "ended_at": "2026-09-02T09:10:00Z"},
+        {"activity_at": dt.datetime(2026, 9, 2, 10, 30, 0)},
+        {"activity_at": dt.datetime(2026, 9, 2, 9, 10, 0)},
     ]}
     out = cr._last_activity_by_crew(["alpha"], live_runs_by_crew={}, runs_by_crew=runs_by_crew,
-                                    sessions_by_crew={}, now=now)
-    assert out["alpha"] == cr.orient_time.to_mst("2026-09-02T10:30:00Z")
+                                    now=now)
+    assert out["alpha"] == cr.orient_time.to_mst("2026-09-02T10:30:00Z", assume_utc=True)
 
 
-def test_last_activity_by_crew_uses_the_newest_session_heartbeat():
+def test_last_activity_by_crew_uses_a_live_sessions_last_event_age():
     now = cr.orient_time.to_mst("2026-09-02T20:00:00Z")
-    sessions_by_crew = {"alpha": [{"heartbeat_at": "2026-09-02T11:00:00Z"},
-                                 {"heartbeat_at": "2026-09-02T08:00:00Z"}]}
-    out = cr._last_activity_by_crew(["alpha"], live_runs_by_crew={}, runs_by_crew={},
-                                    sessions_by_crew=sessions_by_crew, now=now)
-    assert out["alpha"] == cr.orient_time.to_mst("2026-09-02T11:00:00Z")
+    live_sessions_by_crew = {"alpha": [_session(last_event_age=300.0)]}
+    out = cr._last_activity_by_crew(["alpha"], live_runs_by_crew={}, runs_by_crew={}, now=now,
+                                    live_sessions_by_crew=live_sessions_by_crew)
+    assert out["alpha"] == now - dt.timedelta(seconds=300.0)
 
 
 def test_last_activity_by_crew_is_none_for_a_crew_with_no_signal_at_all():
     now = cr.orient_time.to_mst("2026-09-02T20:00:00Z")
-    out = cr._last_activity_by_crew(["alpha"], live_runs_by_crew={}, runs_by_crew={},
-                                    sessions_by_crew={}, now=now)
+    out = cr._last_activity_by_crew(["alpha"], live_runs_by_crew={}, runs_by_crew={}, now=now)
     assert out["alpha"] is None
 
 
@@ -1319,30 +1320,32 @@ def test_last_activity_by_crew_is_none_for_a_crew_with_no_signal_at_all():
 # --- alphabetical, and click-to-sort headers are rendered -------------------
 
 
-def test_live_html_sorts_most_recent_activity_first_by_default(tmp_path, monkeypatch):
-    root = tmp_path / "agent-runs"
-    today = _today()
-    _write_run(root, today, "run-1", repo="alpha", started_at=f"{today}T10:00:00Z",
-              ended_at=f"{today}T10:10:00Z")
+def _now_naive():
+    return dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
+
+
+def test_live_html_sorts_most_recent_activity_first_by_default(monkeypatch):
+    now = _now_naive()
     roster = {"projects": [
         {"slug": "alpha", "label": "Alpha", "repo": "/x", "lanes": []},
         {"slug": "quiet", "label": "Quiet", "repo": "/y", "lanes": []},
     ], "autonomous": []}
-    _patch_sources(monkeypatch, roster=roster)
+    _patch_sources(monkeypatch, roster=roster,
+                   finished_runs=[_finished_run("run-1", repo="alpha", started_at=now,
+                                                ended_at=now, produced_at=now)])
     html = cr.live_html(frozenset(), True)
     assert html.index(">Alpha<") < html.index(">Quiet<")
 
 
-def test_live_html_a_crew_with_no_activity_signal_sorts_last(tmp_path, monkeypatch):
-    root = tmp_path / "agent-runs"
-    today = _today()
-    _write_run(root, today, "run-1", repo="active", started_at=f"{today}T10:00:00Z",
-              ended_at=f"{today}T10:10:00Z")
+def test_live_html_a_crew_with_no_activity_signal_sorts_last(monkeypatch):
+    now = _now_naive()
     roster = {"projects": [
         {"slug": "quiet", "label": "Quiet", "repo": "/y", "lanes": []},
         {"slug": "active", "label": "Active", "repo": "/x", "lanes": []},
     ], "autonomous": []}
-    _patch_sources(monkeypatch, roster=roster)
+    _patch_sources(monkeypatch, roster=roster,
+                   finished_runs=[_finished_run("run-1", repo="active", started_at=now,
+                                                ended_at=now, produced_at=now)])
     html = cr.live_html(frozenset(), True)
     assert html.index(">Active<") < html.index(">Quiet<")
 
@@ -1365,28 +1368,25 @@ def _roster_one_crew(slug="convivy-orient", label="Convivy Orient"):
            "autonomous": []}
 
 
-def test_live_html_shows_a_runs_panel_for_a_crew_with_recent_runs(tmp_path, monkeypatch):
-    root = tmp_path / "agent-runs"
-    today = _today()
-    _write_run(root, today, "run-1", agent="orient-coder", label="ship-crews-page",
-              repo="convivy-orient", started_at=f"{today}T10:00:00Z",
-              ended_at=f"{today}T10:20:00Z")
-    _patch_sources(monkeypatch, roster=_roster_one_crew())
+def test_live_html_shows_a_runs_panel_for_a_crew_with_recent_runs(monkeypatch):
+    now = _now_naive()
+    run = _finished_run("run-1", agent="orient-coder", purpose="ship the crews page",
+                        repo="convivy-orient", started_at=now, ended_at=now, produced_at=now)
+    _patch_sources(monkeypatch, roster=_roster_one_crew(), finished_runs=[run])
     html = cr.live_html(frozenset(), True)
     assert "orient-coder" in html
-    assert "ship-crews-page" in html
+    assert "ship the crews page" in html
     assert "cr-runs" in html
 
 
-def test_live_html_runs_panel_has_column_headers(tmp_path, monkeypatch):
+def test_live_html_runs_panel_has_column_headers(monkeypatch):
     """The operator, reading /crews, 2026-09-02: "the expanded table needs column
     headers" — `runs_html`'s standalone page already had them; the per-crew
     panel on /crews itself did not."""
-    root = tmp_path / "agent-runs"
-    today = _today()
-    _write_run(root, today, "run-1", repo="convivy-orient",
-              started_at=f"{today}T10:00:00Z", ended_at=f"{today}T10:20:00Z")
-    _patch_sources(monkeypatch, roster=_roster_one_crew())
+    now = _now_naive()
+    run = _finished_run("run-1", repo="convivy-orient", started_at=now, ended_at=now,
+                        produced_at=now)
+    _patch_sources(monkeypatch, roster=_roster_one_crew(), finished_runs=[run])
     html = cr.live_html(frozenset(), True)
     assert '<div class="cr-run cr-run-head">' in html
     assert "<span class=\"cr-run-when\">Started</span>" in html
@@ -1398,60 +1398,141 @@ def test_live_html_shows_no_runs_panel_for_a_crew_with_none_in_window(monkeypatc
     assert 'class="cr-runs"' not in html
 
 
-def test_live_html_renders_an_in_flight_run_as_running(tmp_path, monkeypatch):
-    root = tmp_path / "agent-runs"
-    today = _today()
-    _write_run(root, today, "run-live", repo="convivy-orient",
-              started_at=f"{today}T10:00:00Z", ended_at=None, no_cost=True, no_outcome=True)
-    _patch_sources(monkeypatch, roster=_roster_one_crew())
+def test_live_html_renders_an_in_flight_run_as_running(monkeypatch):
+    now = _now_naive()
+    live = lc.LiveRunRecord(run_id="run-live", agent="a", task="t", started_at=now,
+                            repo="convivy-orient", worktree="/x", pid=1, parent_run=None,
+                            holds=[])
+    _patch_sources(monkeypatch, roster=_roster_one_crew(),
+                   live_runs=_live_runs_result([live]))
     html = cr.live_html(frozenset(), True)
     assert "running" in html
     assert "in progress" in html  # the cost cell, honest about not being $0
 
 
-def test_live_html_names_an_unresolved_session_rather_than_dropping_the_run(
-        tmp_path, monkeypatch):
-    root = tmp_path / "agent-runs"
-    today = _today()
-    _write_run(root, today, "run-orphan", repo="convivy-orient", co_session="ghost-session",
-              started_at=f"{today}T10:00:00Z", ended_at=f"{today}T10:10:00Z")
-    _patch_sources(monkeypatch, roster=_roster_one_crew())
+def test_live_html_groups_the_panel_by_dispatching_crew(monkeypatch):
+    """`rv["crew"]`'s group line uses the roster's own label when the
+    dispatching crew is one of the viewer's visible rows, else the raw
+    slug — `_roster_one_crew()` only carries "convivy-orient", so the
+    dispatching crew "vivy" here falls back to its raw slug."""
+    now = _now_naive()
+    run = _finished_run("run-1", repo="convivy-orient", crew="vivy", started_at=now,
+                        ended_at=now, produced_at=now)
+    _patch_sources(monkeypatch, roster=_roster_one_crew(), finished_runs=[run])
     html = cr.live_html(frozenset(), True)
-    assert "run-orphan" not in html  # run_id itself isn't rendered, but the row must be
-    assert "session not recorded" in html
+    assert "dispatched by vivy" in html
 
 
-def test_live_html_names_a_session_with_no_recorded_model(tmp_path, monkeypatch):
-    root = tmp_path / "agent-runs"
-    today = _today()
-    _write_run(root, today, "run-1", repo="convivy-orient", co_session="sess-1",
-              started_at=f"{today}T10:00:00Z", ended_at=f"{today}T10:10:00Z")
-    _write_session(root, today, "sess-1", model="")
-    _patch_sources(monkeypatch, roster=_roster_one_crew())
+def _both_and_live_only(now):
+    """A run in both the live register and the finished records
+    ("run-both", task BOTH-TASK-MARKER), plus a live-only control
+    ("run-live", task LIVE-ONLY-MARKER)."""
+    finished = _finished_run("run-both", repo="convivy-orient", crew="convivy-orient",
+                             started_at=now, ended_at=now, produced_at=now)
+    both = lc.LiveRunRecord(run_id="run-both", agent="a", task="BOTH-TASK-MARKER",
+                            started_at=now, repo="convivy-orient", worktree="/x", pid=1,
+                            parent_run=None, holds=[])
+    live_only = lc.LiveRunRecord(run_id="run-live", agent="a", task="LIVE-ONLY-MARKER",
+                                 started_at=now, repo="convivy-orient", worktree="/y", pid=2,
+                                 parent_run=None, holds=[])
+    return finished, [both, live_only]
+
+
+def test_live_bosun_state_omits_a_run_that_has_a_finished_record(monkeypatch):
+    """`_visible_live_runs`'s `finished_ids` filter: the run in both stores
+    is finished, so its live task text renders nowhere on /crews (the panel
+    shows its finished row, which carries no task), while the live-only
+    control still shows in the Live Bosun state list."""
+    now = _now_naive()
+    finished, live = _both_and_live_only(now)
+    _patch_sources(monkeypatch, roster=_roster_one_crew(), finished_runs=[finished],
+                   live_runs=_live_runs_result(live))
     html = cr.live_html(frozenset(), True)
-    assert "model not recorded" in html
+    assert "BOTH-TASK-MARKER" not in html
+    live_section = html.split("Live Bosun state", 1)[1]
+    assert "LIVE-ONLY-MARKER" in live_section
 
 
-def test_live_html_caps_the_panel_and_links_to_view_all(tmp_path, monkeypatch):
-    root = tmp_path / "agent-runs"
-    today = _today()
-    for i in range(cr.RUNS_PANEL_LIMIT + 3):
-        _write_run(root, today, f"run-{i:03d}", repo="convivy-orient", co_session=f"sess-{i}",
-                  started_at=f"{today}T{i % 20:02d}:00:00Z", ended_at=f"{today}T{i % 20:02d}:10:00Z")
-    _patch_sources(monkeypatch, roster=_roster_one_crew())
+def test_crews_runs_page_shows_a_run_in_both_stores_once(monkeypatch):
+    """`runs_html`'s own dedup for /crews/runs: the run in both stores is
+    one finished row, and the live-only control is one running row."""
+    now = _now_naive()
+    finished, live = _both_and_live_only(now)
+    _patch_sources(monkeypatch, roster=_roster_one_crew(), finished_runs=[finished],
+                   live_runs=_live_runs_result(live))
+    html = cr.runs_html({"product": "convivy-orient"}, frozenset(), True)
+    # The label comes from the crew-name override, which reads the registry,
+    # so match the count alone.
+    assert re.search(r"\b2 runs for ", html)
+    assert "BOTH-TASK-MARKER" not in html
+    assert html.count("LIVE-ONLY-MARKER") == 1
+
+
+def test_dispatching_crew_slug_is_labelled_through_its_home_repo(tmp_path, monkeypatch):
+    """A record's `crew` is a project slug ("bosun") while the roster keys
+    the row by repo ("agent-platform"); the group line uses that row's
+    label, not the raw slug."""
+    _registry(tmp_path, monkeypatch, {
+        "bosun": {"crew": "bosun", "lifecycle": "active", "repos": ["agent-platform"],
+                  "home_dir": "<root>/agent-platform"}})
+    now = _now_naive()
+    run = _finished_run("run-1", repo="agent-platform", crew="bosun", started_at=now,
+                        ended_at=now, produced_at=now)
+    _patch_sources(monkeypatch, roster=_roster_one_crew("agent-platform", "Bosun Crew"),
+                   finished_runs=[run])
+    html = cr.live_html(frozenset({"bosun"}), True)
+    assert "dispatched by Bosun Crew" in html
+    assert "dispatched by bosun" not in html
+
+
+def test_a_scoped_viewer_is_not_told_which_hidden_crew_dispatched_a_run(tmp_path, monkeypatch):
+    """A run in a repo the viewer may see, dispatched by a crew outside
+    their scope, names that crew only to a whole-fleet viewer: a scoped
+    viewer sees "another crew", so the hidden crew's existence does not
+    ride along on a visible row."""
+    _registry(tmp_path, monkeypatch, {
+        "alpha": {"crew": "alpha", "lifecycle": "active", "repos": ["alpha"],
+                  "home_dir": "<root>/alpha"},
+        "zzsecretcrew": {"crew": "zzsecretcrew", "lifecycle": "active",
+                         "repos": ["zzsecretcrew"], "home_dir": "<root>/zzsecretcrew"}})
+    now = _now_naive()
+    run = _finished_run("run-1", product="alpha", repo="alpha", crew="zzsecretcrew",
+                        started_at=now, ended_at=now, produced_at=now)
+    _patch_sources(monkeypatch, roster=_roster_one_crew("alpha", "Alpha"),
+                   finished_runs=[run])
+    scoped = cr.live_html(frozenset({"alpha"}), False)
+    assert "dispatched by another crew" in scoped
+    assert "zzsecretcrew" not in scoped
+    assert "dispatched by zzsecretcrew" in cr.live_html(frozenset({"alpha"}), True)
+
+
+def test_live_html_names_dispatching_crew_not_recorded_for_a_pre_1107_run(monkeypatch):
+    now = _now_naive()
+    run = _finished_run("run-1", repo="convivy-orient", crew=None, started_at=None,
+                        ended_at=None, duration_s=None, produced_at=now)
+    _patch_sources(monkeypatch, roster=_roster_one_crew(), finished_runs=[run])
+    html = cr.live_html(frozenset(), True)
+    assert "dispatching crew not recorded" in html
+
+
+def test_live_html_caps_the_panel_and_links_to_view_all(monkeypatch):
+    now = _now_naive()
+    runs = [_finished_run(f"run-{i:03d}", repo="convivy-orient",
+                          started_at=now - dt.timedelta(minutes=i), ended_at=now,
+                          produced_at=now - dt.timedelta(minutes=i))
+            for i in range(cr.RUNS_PANEL_LIMIT + 3)]
+    _patch_sources(monkeypatch, roster=_roster_one_crew(), finished_runs=runs)
     html = cr.live_html(frozenset(), True)
     assert "3 more in this window" in html
     assert "/crews/runs?product=convivy-orient" in html
 
 
-def test_live_html_escapes_a_hostile_run_label(tmp_path, monkeypatch):
-    root = tmp_path / "agent-runs"
-    today = _today()
-    _write_run(root, today, "run-1", repo="convivy-orient",
-              label="<script>alert(1)</script>",
-              started_at=f"{today}T10:00:00Z", ended_at=f"{today}T10:10:00Z")
-    _patch_sources(monkeypatch, roster=_roster_one_crew())
-    html = cr.live_html(frozenset(), True)
+def test_run_row_html_escapes_a_hostile_work_item():
+    now = _now_naive()
+    run = _finished_run("run-1", repo="convivy-orient", work_item='x"><script>alert(1)</script>',
+                        started_at=now, ended_at=now, produced_at=now)
+    rv = cr._finished_run_view(run)
+    html = cr._run_row_html(rv)
     assert "<script>alert(1)</script>" not in html
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html
 
@@ -1471,29 +1552,26 @@ def test_runs_html_with_an_unknown_product_also_asks_the_reader_to_pick_a_crew(m
     assert "Pick a crew" in html
 
 
-def test_runs_html_lists_a_crews_runs_over_the_default_window(tmp_path, monkeypatch):
-    root = tmp_path / "agent-runs"
-    today = _today()
-    _write_run(root, today, "run-1", agent="orient-coder", label="a-task",
-              repo="convivy-orient", started_at=f"{today}T10:00:00Z",
-              ended_at=f"{today}T10:10:00Z")
-    _patch_sources(monkeypatch, roster=_roster_one_crew())
+def test_runs_html_lists_a_crews_runs_over_the_default_window(monkeypatch):
+    now = _now_naive()
+    run = _finished_run("run-1", agent="orient-coder", purpose="a task",
+                        repo="convivy-orient", started_at=now, ended_at=now, produced_at=now)
+    _patch_sources(monkeypatch, roster=_roster_one_crew(), finished_runs=[run])
     html = cr.runs_html({"product": "convivy-orient"}, frozenset(), True)
     assert "orient-coder" in html
-    assert "a-task" in html
+    assert "a task" in html
 
 
-def test_runs_html_honors_an_explicit_custom_range(tmp_path, monkeypatch):
-    root = tmp_path / "agent-runs"
-    _write_run(root, "2026-08-01", "run-old", agent="orient-coder", label="archived-task",
-              repo="convivy-orient", started_at="2026-08-01T10:00:00Z",
-              ended_at="2026-08-01T10:10:00Z")
-    _patch_sources(monkeypatch, roster=_roster_one_crew())
+def test_runs_html_honors_an_explicit_custom_range(monkeypatch):
+    old = dt.datetime(2026, 8, 1, 10, 0, 0)
+    run = _finished_run("run-old", agent="orient-coder", purpose="archived task",
+                        repo="convivy-orient", started_at=old, ended_at=old, produced_at=old)
+    _patch_sources(monkeypatch, roster=_roster_one_crew(), finished_runs=[run])
     # Outside the default window, so it should be absent with no range given...
-    assert "archived-task" not in cr.runs_html({"product": "convivy-orient"}, frozenset(), True)
+    assert "archived task" not in cr.runs_html({"product": "convivy-orient"}, frozenset(), True)
     # ...and present once the range covers it.
     html = cr.runs_html({"product": "convivy-orient", "from": "2026-08-01", "to": "2026-08-01"}, frozenset(), True)
-    assert "archived-task" in html
+    assert "archived task" in html
 
 
 def test_runs_html_says_so_when_a_crew_has_no_runs_in_the_chosen_window(monkeypatch):
@@ -1505,170 +1583,148 @@ def test_runs_html_says_so_when_a_crew_has_no_runs_in_the_chosen_window(monkeypa
     assert "No runs for Orient in this window." in html
 
 
-# --- _read_json: a syntactically valid but wrong-shaped record is skipped, --
-# --- not propagated as an AttributeError on the next .get() ----------------
+def _library_and_knowledge(tmp_path, monkeypatch):
+    """The Library's home repo has a row and its `knowledge` repo has none,
+    because roster discovery skips `knowledge`."""
+    _registry(tmp_path, monkeypatch, {
+        "library": {"crew": "library", "lifecycle": "active",
+                    "repos": ["library", "knowledge"], "home_dir": "<root>/library"},
+        "alpha": {"crew": "alpha", "lifecycle": "active", "repos": ["alpha"],
+                  "home_dir": "<root>/alpha"}})
 
 
-def test_read_json_returns_none_for_a_list(tmp_path):
-    p = tmp_path / "meta.json"
-    p.write_text("[1, 2, 3]")
-    assert cr._read_json(p) is None
+def test_a_run_in_a_repo_with_no_row_shows_on_its_owning_crews_row(tmp_path, monkeypatch):
+    """E23: a run is never in neither list. On 2026-11-05 twenty runs in
+    `knowledge` appeared on no /crews row."""
+    _library_and_knowledge(tmp_path, monkeypatch)
+    now = _now_naive()
+    run = _finished_run("run-k", product="library", repo="knowledge", crew="library",
+                        started_at=now, ended_at=now, produced_at=now)
+    live = lc.LiveRunRecord(run_id="run-l", agent="a", task="t", started_at=now,
+                            repo="knowledge", worktree="/x", pid=1, parent_run=None, holds=[])
+    _patch_sources(monkeypatch, roster=_roster_one_crew("library", "Library"),
+                   finished_runs=[run], live_runs=_live_runs_result([live]))
+    html = cr.live_html(frozenset({"library"}), True)
+    assert re.search(r"<summary>2 runs ", html)
+    page = cr.runs_html({"product": "library"}, frozenset({"library"}), True)
+    assert re.search(r"\b2 runs for ", page)
 
 
-def test_read_json_returns_none_for_a_bare_null(tmp_path):
-    p = tmp_path / "meta.json"
-    p.write_text("null")
-    assert cr._read_json(p) is None
+def test_runs_html_omits_a_live_run_started_after_the_window(monkeypatch):
+    """Seen live 2026-11-06: two runs started that day counted on the page for
+    2026-11-05. The control started before the window's end stays."""
+    after = lc.LiveRunRecord(run_id="run-after", agent="a", task="AFTER-MARKER",
+                             started_at=dt.datetime(2026, 11, 6, 9, 0), repo="convivy-orient",
+                             worktree="/x", pid=1, parent_run=None, holds=[])
+    during = lc.LiveRunRecord(run_id="run-during", agent="a", task="DURING-MARKER",
+                              started_at=dt.datetime(2026, 11, 5, 23, 0), repo="convivy-orient",
+                              worktree="/y", pid=2, parent_run=None, holds=[])
+    _patch_sources(monkeypatch, roster=_roster_one_crew(),
+                   live_runs=_live_runs_result([after, during]))
+    page = cr.runs_html({"product": "convivy-orient", "from": "2026-11-05", "to": "2026-11-05"},
+                        frozenset(), True)
+    assert "AFTER-MARKER" not in page
+    assert "DURING-MARKER" in page
 
 
-def test_read_json_returns_none_for_a_bare_string(tmp_path):
-    p = tmp_path / "meta.json"
-    p.write_text('"oops"')
-    assert cr._read_json(p) is None
+def test_runs_html_asks_the_library_for_every_repo_of_the_row(tmp_path, monkeypatch):
+    _library_and_knowledge(tmp_path, monkeypatch)
+    seen = {}
+
+    def _fake(since, until=None, *, repo=None):
+        seen["repo"] = repo
+        return []
+    _patch_sources(monkeypatch, roster=_roster_one_crew("library", "Library"))
+    monkeypatch.setattr(cr.library_client, "list_finished_runs", _fake)
+    cr.runs_html({"product": "library"}, frozenset({"library"}), True)
+    assert seen["repo"] == ["library", "knowledge"]
 
 
-def test_read_json_still_returns_a_dict_when_shaped_right(tmp_path):
-    p = tmp_path / "meta.json"
-    p.write_text(json.dumps({"a": 1}))
-    assert cr._read_json(p) == {"a": 1}
+def test_a_sibling_repo_is_not_placed_on_a_row_the_viewer_cannot_see(tmp_path, monkeypatch):
+    """A scoped viewer without the Library has no row for its home repo, so a
+    `knowledge` run reaches no row they can see."""
+    _library_and_knowledge(tmp_path, monkeypatch)
+    now = _now_naive()
+    run = _finished_run("run-k", product="library", repo="knowledge", crew="library",
+                        started_at=now, ended_at=now, produced_at=now)
+    _patch_sources(monkeypatch, roster=_roster_one_crew("alpha", "Alpha"), finished_runs=[run])
+    html = cr.live_html(frozenset({"alpha"}), False)
+    assert 'class="cr-runs"' not in html
+    assert "knowledge" not in html
 
 
-def test_a_run_with_a_list_shaped_meta_is_skipped_and_other_crews_still_render(
+def test_an_unreadable_registry_places_no_sibling_repo(monkeypatch):
+    def down():
+        raise cr.crew_registry.RegistryUnavailable("no file")
+    monkeypatch.setattr(cr.crew_registry, "units", down)
+    assert cr._sibling_repo_rows({"library"}) == {}
+
+
+def test_live_bosun_state_shows_a_utc_start_in_mst():
+    """`library_client._iso` makes `started_at` naive UTC, and `orient_time.fmt`
+    reads a naive value as MST unless told otherwise. Seen live 2026-11-06: a
+    16:54Z start read "16:54 MST"."""
+    run = lc.LiveRunRecord(run_id="run-x", agent="a", task="t",
+                           started_at=dt.datetime(2026, 11, 6, 16, 54, 41),
+                           repo="alpha", worktree="/x", pid=1, parent_run=None, holds=[])
+    assert "2026-11-06 09:54 MST" in cr._live_run_line_html(run)
+
+
+def test_runs_html_sends_repo_as_the_query_filter(monkeypatch):
+    """`/crews/runs` narrows the Library read to one crew via `repo=`,
+    rather than paging through every other crew's runs in the window."""
+    seen = {}
+
+    def _fake(since, until=None, *, repo=None):
+        seen["repo"] = repo
+        return []
+    _patch_sources(monkeypatch, roster=_roster_one_crew())
+    monkeypatch.setattr(cr.library_client, "list_finished_runs", _fake)
+    cr.runs_html({"product": "convivy-orient"}, frozenset(), True)
+    assert "convivy-orient" in seen["repo"]
+
+
+# --- run history unavailable: the Library cannot be reached ----------------
+
+
+def test_live_html_says_run_history_is_unavailable_when_the_library_raises(monkeypatch):
+    _patch_sources(monkeypatch, roster=_roster_one_crew(), finished_runs_raises=True)
+    html = cr.live_html(frozenset(), True)
+    assert "Run history is unavailable: the Library could not be reached." in html
+    assert 'class="cr-runs"' not in html
+
+
+def test_runs_html_says_run_history_is_unavailable_when_the_library_raises(monkeypatch):
+    _patch_sources(monkeypatch, roster=_roster_one_crew(), finished_runs_raises=True)
+    html = cr.runs_html({"product": "convivy-orient"}, frozenset(), True)
+    assert "Run history is unavailable: the Library could not be reached." in html
+
+
+def test_live_html_renders_from_a_library_stub_with_no_run_directory_on_disk(
         tmp_path, monkeypatch):
-    """The finding: one bad record used to break the render for every crew's
-    panel via AttributeError, because `_load_run_records` builds one flat
-    list across ALL crews before grouping by repo. Pinned with the bad record
-    under one crew's run and the asserted-rendering run under a DIFFERENT
-    crew, so this only passes if per-crew isolation actually holds — a
-    single-crew fixture would pass even if a bad record anywhere still broke
-    every panel, since there'd be no second panel to prove survived."""
-    root = tmp_path / "agent-runs"
-    today = _today()
-    _write_run(root, today, "run-good", agent="orient-coder", label="good-task",
-              repo="delta", started_at=f"{today}T10:00:00Z",
-              ended_at=f"{today}T10:10:00Z")
-    bad_dir = root / today / "run-bad"
-    bad_dir.mkdir(parents=True)
-    (bad_dir / "meta.json").write_text("[1, 2, 3]")
-    roster = {"projects": [
-        {"slug": "alpha", "label": "Alpha", "repo": "/x", "lanes": []},
-        {"slug": "delta", "label": "Delta", "repo": "/y", "lanes": []},
-    ], "autonomous": []}
-    _patch_sources(monkeypatch, roster=roster)
+    """E23's definition of done: the panel renders from a Library stub with
+    no run directory present on disk, and nothing under the stubbed home
+    directory is ever created or opened."""
+    monkeypatch.setattr(pathlib.Path, "home", lambda: tmp_path)
+    now = _now_naive()
+    run = _finished_run("run-1", repo="convivy-orient", purpose="build", started_at=now,
+                        ended_at=now, produced_at=now)
+    _patch_sources(monkeypatch, roster=_roster_one_crew(), finished_runs=[run])
     html = cr.live_html(frozenset(), True)
-    assert "good-task" in html
-    assert "orient-coder" in html
+    assert "build" in html
+    assert list((tmp_path).glob("**/*")) == []
 
 
-def test_a_run_with_list_shaped_exit_status_does_not_crash_other_crews(tmp_path, monkeypatch):
-    """Round-2 finding: the wrong-shape guard closed the OUTER json-value
-    check but not a wrong-typed FIELD inside an otherwise-valid dict.
-    `exit_status` as a list is unhashable and crashes `_EXIT_LABELS.get` in
-    `_outcome_summary`, one flat list deep across every crew — same
-    two-crew shape as above so a regression that loses per-crew isolation
-    for this nested case is actually caught."""
-    root = tmp_path / "agent-runs"
-    today = _today()
-    _write_run(root, today, "run-good", agent="orient-coder", label="good-task",
-              repo="delta", started_at=f"{today}T10:00:00Z",
-              ended_at=f"{today}T10:10:00Z")
-    _write_run(root, today, "run-bad-status", agent="orient-coder", label="bad-status-task",
-              repo="alpha", started_at=f"{today}T09:00:00Z",
-              ended_at=f"{today}T09:10:00Z",
-              outcome={"exit_status": ["x"], "files_modified": [], "prs_opened": []})
-    roster = {"projects": [
-        {"slug": "alpha", "label": "Alpha", "repo": "/x", "lanes": []},
-        {"slug": "delta", "label": "Delta", "repo": "/y", "lanes": []},
-    ], "autonomous": []}
-    _patch_sources(monkeypatch, roster=roster)
-    html = cr.live_html(frozenset(), True)
-    assert "good-task" in html
-
-
-def test_a_run_with_int_shaped_prs_opened_does_not_crash_other_crews(tmp_path, monkeypatch):
-    """`prs_opened`/`files_modified` as a non-list crashes `len(...)` in
-    `_outcome_summary` — same failure class and same two-crew isolation
-    check as the exit_status case above."""
-    root = tmp_path / "agent-runs"
-    today = _today()
-    _write_run(root, today, "run-good", agent="orient-coder", label="good-task",
-              repo="delta", started_at=f"{today}T10:00:00Z",
-              ended_at=f"{today}T10:10:00Z")
-    _write_run(root, today, "run-bad-prs", agent="orient-coder", label="bad-prs-task",
-              repo="alpha", started_at=f"{today}T09:00:00Z",
-              ended_at=f"{today}T09:10:00Z",
-              outcome={"exit_status": "completed", "files_modified": [], "prs_opened": 3})
-    roster = {"projects": [
-        {"slug": "alpha", "label": "Alpha", "repo": "/x", "lanes": []},
-        {"slug": "delta", "label": "Delta", "repo": "/y", "lanes": []},
-    ], "autonomous": []}
-    _patch_sources(monkeypatch, roster=roster)
-    html = cr.live_html(frozenset(), True)
-    assert "good-task" in html
-
-
-def test_a_run_with_int_shaped_agent_does_not_crash_other_crews(tmp_path, monkeypatch):
-    """`agent`/`label`/`model_resolved` as a non-string crashes `escape(...)`
-    in `_run_row_html`, since `meta.get("agent") or "—"` only falls back on
-    FALSY values, never on wrong types. Same two-crew isolation check."""
-    root = tmp_path / "agent-runs"
-    today = _today()
-    _write_run(root, today, "run-good", agent="orient-coder", label="good-task",
-              repo="delta", started_at=f"{today}T10:00:00Z",
-              ended_at=f"{today}T10:10:00Z")
-    bad_dir = root / today / "run-bad-agent"
-    bad_dir.mkdir(parents=True)
-    (bad_dir / "meta.json").write_text(json.dumps({
-        "run_id": "run-bad-agent", "agent": 7, "task": "t", "label": None,
-        "started_at": f"{today}T09:00:00Z", "ended_at": f"{today}T09:10:00Z",
-        "repo": "alpha", "model_resolved": "m", "co_session": None,
-    }))
-    roster = {"projects": [
-        {"slug": "alpha", "label": "Alpha", "repo": "/x", "lanes": []},
-        {"slug": "delta", "label": "Delta", "repo": "/y", "lanes": []},
-    ], "autonomous": []}
-    _patch_sources(monkeypatch, roster=roster)
-    html = cr.live_html(frozenset(), True)
-    assert "good-task" in html
-
-
-def test_a_session_with_a_null_shaped_meta_is_skipped_and_others_still_render(
+def test_runs_html_renders_from_a_library_stub_with_no_run_directory_on_disk(
         tmp_path, monkeypatch):
-    root = tmp_path / "agent-runs"
-    today = _today()
-    _write_run(root, today, "run-1", repo="convivy-orient", co_session="sess-good",
-              started_at=f"{today}T10:00:00Z", ended_at=f"{today}T10:10:00Z")
-    _write_session(root, today, "sess-good")
-    bad_session_dir = root / today / "co-sess-bad"
-    bad_session_dir.mkdir(parents=True)
-    (bad_session_dir / "meta.json").write_text("null")
-    date_dirs = cr._date_dirs(dt.date.fromisoformat(today), dt.date.fromisoformat(today))
-    sessions = cr._load_session_records(date_dirs)
-    assert "sess-good" in sessions
-    assert len(sessions) == 1
-
-
-def test_a_session_with_list_shaped_session_id_does_not_crash_the_load(tmp_path):
-    """Round-2 finding: `session_id` as a list is unhashable, which crashed
-    `out[meta["session_id"]] = meta` — the preceding `meta.get("session_id")`
-    truthiness check doesn't imply hashability. A wrong-typed session_id is
-    now normalized to None (falsy) and the record is skipped, same as a
-    missing session_id, rather than propagating a TypeError."""
-    root = tmp_path / "agent-runs"
-    today = _today()
-    _write_session(root, today, "sess-good")
-    bad_session_dir = root / today / "co-sess-bad"
-    bad_session_dir.mkdir(parents=True)
-    (bad_session_dir / "meta.json").write_text(json.dumps({
-        "kind": "co-session", "session_id": ["not", "a", "string"],
-        "started_at": f"{today}T09:00:00Z", "heartbeat_at": f"{today}T09:05:00Z",
-        "cwd": str(cr.CONVIVY_ROOT / "convivy-orient"), "product": "convivy-orient",
-        "model": "", "transcript_path": "/x.jsonl", "ppid": 1,
-    }))
-    date_dirs = cr._date_dirs(dt.date.fromisoformat(today), dt.date.fromisoformat(today))
-    sessions = cr._load_session_records(date_dirs)
-    assert "sess-good" in sessions
-    assert len(sessions) == 1
+    monkeypatch.setattr(pathlib.Path, "home", lambda: tmp_path)
+    now = _now_naive()
+    run = _finished_run("run-1", repo="convivy-orient", purpose="build", started_at=now,
+                        ended_at=now, produced_at=now)
+    _patch_sources(monkeypatch, roster=_roster_one_crew(), finished_runs=[run])
+    html = cr.runs_html({"product": "convivy-orient"}, frozenset(), True)
+    assert "build" in html
+    assert list((tmp_path).glob("**/*")) == []
 
 
 # --- build_static: the static fallback must never carry real crew data ------
@@ -1687,3 +1743,124 @@ def test_build_static_seeds_an_empty_fallback_not_real_data(tmp_path, monkeypatc
     html = (tmp_path / "crews.html").read_text(encoding="utf-8")
     assert "Alpha" not in html
     assert "Live view unavailable" in html
+
+
+# --- live crew sessions from the Library's GET /sessions (CQ·89) -------------
+
+_TWO_HOMES = {
+    "alpha": {"crew": "alpha", "lifecycle": "active", "repos": ["alpha"],
+              "home_dir": "<root>/alpha"},
+    "delta": {"crew": "delta", "lifecycle": "active", "repos": ["delta"],
+              "home_dir": "<root>/delta"},
+}
+_TWO_CREWS = {"projects": [
+    {"slug": "alpha", "label": "Alpha", "repo": "/x", "lanes": []},
+    {"slug": "delta", "label": "Delta", "repo": "/y", "lanes": []},
+], "autonomous": []}
+
+
+def _row_for(html, label):
+    start = html.index(f">{label}<")
+    return html[start:html.index('<div class="cr-group">', start)
+                if '<div class="cr-group">' in html[start:] else len(html)]
+
+
+def test_a_working_co_with_nothing_dispatched_shows_in_flight(tmp_path, monkeypatch):
+    """CQ·89's reported case: a crew whose co was working with no run out
+    showed nothing in its row."""
+    _registry(tmp_path, monkeypatch, _TWO_HOMES)
+    _patch_sources(monkeypatch, roster=_TWO_CREWS,
+                   live_sessions=_live_sessions_result([_session(crew="alpha")]))
+    html = cr.live_html(frozenset({"alpha", "delta"}), True)
+    assert "co working" in _row_for(html, "Alpha")
+    assert "co working" not in _row_for(html, "Delta")
+
+
+@pytest.mark.parametrize("kw", [{"state": "waiting"}, {"alive": False}, {"alive": None}])
+def test_only_an_alive_working_session_marks_in_flight(tmp_path, monkeypatch, kw):
+    _registry(tmp_path, monkeypatch, _TWO_HOMES)
+    _patch_sources(monkeypatch, roster=_TWO_CREWS,
+                   live_sessions=_live_sessions_result([_session(crew="alpha", **kw)]))
+    html = cr.live_html(frozenset({"alpha", "delta"}), True)
+    assert "co working" not in _row_for(html, "Alpha")
+
+
+def test_a_live_sessions_last_event_feeds_last_activity(tmp_path, monkeypatch):
+    _registry(tmp_path, monkeypatch, _TWO_HOMES)
+    _patch_sources(monkeypatch, roster=_TWO_CREWS, live_sessions=_live_sessions_result(
+        [_session(crew="alpha", last_event_age=300.0)]))
+    html = cr.live_html(frozenset({"alpha", "delta"}), True)
+    assert ">5m<" in _row_for(html, "Alpha")
+
+
+def test_sessions_unavailable_names_the_reason_and_never_reads_as_none(tmp_path, monkeypatch):
+    _registry(tmp_path, monkeypatch, _TWO_HOMES)
+    _patch_sources(monkeypatch, live_sessions=_live_sessions_result(
+        available=False, reason="no run register is reachable"))
+    html = cr.live_html(frozenset({"alpha", "delta"}), True)
+    assert "Session state is unavailable right now — no run register is reachable." in html
+    assert "No crew session is running right now." not in html
+
+
+def test_the_working_on_line_is_bounded_collapsed_and_escaped(tmp_path, monkeypatch):
+    _registry(tmp_path, monkeypatch, _TWO_HOMES)
+    long_text = "<script>x</script>\n\n" + "word " * 100
+    _patch_sources(monkeypatch, live_sessions=_live_sessions_result(
+        [_session(crew="alpha", text=long_text)]))
+    html = cr.live_html(frozenset({"alpha", "delta"}), True)
+    doing = html[html.index('<span class="cr-sess-doing">'):]
+    doing = doing[:doing.index("</span>")]
+    shown = doing[len('<span class="cr-sess-doing">'):]
+    # The page ships its own <script>, so the check is on the session's line.
+    assert "<script>x" not in html
+    assert "&lt;script&gt;x&lt;/script&gt; word" in shown
+    assert len(shown.replace("&lt;", "<").replace("&gt;", ">")) <= cr.WORKING_ON_LIMIT
+    assert shown.endswith("…")
+    assert "\n" not in shown
+
+
+def test_a_scoped_viewer_sees_no_working_on_text_and_no_other_crews_session(
+        tmp_path, monkeypatch):
+    """Constraint 1: the page cannot establish where a working-on line came
+    from, so the text reaches only the whole-fleet view. An out-of-scope
+    crew's session is absent outright."""
+    _registry(tmp_path, monkeypatch, _TWO_HOMES)
+    _patch_sources(monkeypatch, roster=_TWO_CREWS, live_sessions=_live_sessions_result([
+        _session(session="co-alpha", crew="alpha", text="alpha private note"),
+        _session(session="co-delta", crew="delta", text="delta note")]))
+    html = cr.live_html(frozenset({"alpha"}), False)
+    assert "co-alpha" in html
+    assert "alpha private note" not in html
+    assert "shown to the whole-fleet view only" in html
+    assert "co-delta" not in html
+    assert "delta note" not in html
+
+
+def test_a_session_with_no_home_repo_is_dropped_for_a_scoped_viewer(tmp_path, monkeypatch):
+    _registry(tmp_path, monkeypatch, {
+        "alpha": {"crew": "alpha", "lifecycle": "active", "repos": ["alpha"]}})
+    _patch_sources(monkeypatch, live_sessions=_live_sessions_result(
+        [_session(session="co-alpha", crew="alpha")]))
+    assert "co-alpha" not in cr.live_html(frozenset({"alpha"}), False)
+    assert "co-alpha" in cr.live_html(frozenset({"alpha"}), True)
+
+
+def test_the_page_no_longer_says_a_working_co_is_invisible(monkeypatch):
+    _patch_sources(monkeypatch)
+    html = cr.live_html(frozenset(), True)
+    assert "does not appear" not in html
+    assert "Crew sessions" in html
+
+
+def test_roster_counts_keeps_a_crews_home_and_drops_its_other_repos(tmp_path, monkeypatch):
+    """`www` has its own profile and so its own /engineering/roster row, but it
+    is Orient's repo, and its runs roll up to Orient's row here."""
+    _registry(tmp_path, monkeypatch, {
+        "convivy-orient": {"display": "Orient", "home_dir": "/srv/convivy/convivy-orient",
+                           "repos": ["convivy-orient", "www"]}})
+    lane = [{"agents": [{"slug": "coder"}]}]
+    monkeypatch.setattr(cr.roster_build, "load_roster", lambda: {
+        "projects": [{"slug": "convivy-orient", "label": "Orient", "lanes": lane},
+                     {"slug": "www", "label": "Www", "lanes": lane}],
+        "autonomous": []})
+    assert list(cr._roster_counts(frozenset(), True)) == ["convivy-orient"]

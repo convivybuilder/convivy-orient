@@ -1,13 +1,59 @@
 """Tests for code_health_build.py — the code-health dashboard's data layer.
 
-The gh/git IO is impure (excluded); these pin the metric derivation, where a
-wrong CI pass-rate or test count would mislead the dashboard. The CI-run shape
-is the subtle one: products run CI on PR branches and produce cancelled runs.
+The Library/git IO is impure (excluded); these pin the metric derivation,
+where a wrong CI pass-rate or test count would mislead the dashboard. The
+CI-run shape is the subtle one: products run CI on PR branches and produce
+cancelled runs.
 """
 import json
+import re
+import shutil
+import subprocess
 from datetime import datetime, timezone
 
+import pytest
+
 import code_health_build as ch
+import design_system as ds
+import library_client
+import library_fake
+
+
+def _ci_run(conclusion, status="completed", created_at=None):
+    """A `library_client.CiWorkflowRun` fixture — `harvest()`'s own read
+    shape since CQ·180 (replacing `gh run list --json conclusion,status,
+    createdAt,event`, which the `_run` dict fixture below still stands in
+    for at the `ci_health` layer, since that function is unchanged)."""
+    return library_client.CiWorkflowRun(
+        run_id=1, branch="main", head_sha="abc123", event="push",
+        status=status, conclusion=conclusion, created_at=created_at, updated_at=created_at)
+
+
+def _pr_state_row(**kw):
+    base = dict(
+        repo="convivy/epsilon", number=1, title="t", author="u", draft=False,
+        head_sha="abc123", state="OPEN",
+        produced_at=datetime(2026, 6, 17), ingested_at=datetime(2026, 6, 17),
+        mergeable="clean", review_decision=None,
+        created_at=datetime(2026, 6, 17), merged_at=None,
+        ci_conclusion="success", ci_workflow="ci.yml",
+        ci_run_url="https://github.com/convivy/epsilon/actions/runs/1",
+        ci_captured=True, ci_last_captured_at=datetime(2026, 6, 17),
+        ci_capture_stale=False,
+    )
+    base.update(kw)
+    return library_client.PrStateRow(**base)
+
+
+def _no_library_reads(monkeypatch):
+    """Every repo's row reads nothing from the Library — the safe default
+    for a test that only cares about one metric."""
+    monkeypatch.setattr(library_client, "list_ci_workflow_runs", lambda **kw: [])
+    monkeypatch.setattr(library_client, "list_pr_state", lambda **kw: [])
+    monkeypatch.setattr(library_client, "list_pr_merged_counts", lambda **kw: [])
+    monkeypatch.setattr(library_client, "list_coverage", lambda **kw: [])
+    monkeypatch.setattr(ch, "reverts_recent", lambda p: 0)
+    monkeypatch.setattr(ch, "count_tests", lambda p: 0)
 
 
 # --- ci_health ---------------------------------------------------------------
@@ -45,35 +91,114 @@ def test_harvest_emits_main_only_ci_alongside_all_branch(monkeypatch):
     """The bug this guards: a busy night of agent PRs failing→fixing→merging
     drags the all-branch `ci_pass_rate` below the alert floor while main is
     healthy. harvest() must emit a separate `ci_pass_rate_main`/`ci_last_main`
-    from a `--branch main` harvest, so the alert can gate on merged-code health.
+    from a `branch=["main"]` read, so the alert can gate on merged-code health.
     """
     now = datetime(2026, 6, 17, 12, 0, 0, tzinfo=timezone.utc)
     # all-branch: 2 of 4 decisive green (50%) — PR-branch iteration noise.
-    all_branch = [_run("failure", date="2026-06-17T11:00:00Z"),
-                  _run("failure", date="2026-06-17T10:30:00Z"),
-                  _run("success", date="2026-06-17T10:00:00Z"),
-                  _run("success", date="2026-06-17T09:00:00Z")]
+    all_branch = [_ci_run("failure", created_at=datetime(2026, 6, 17, 11, 0)),
+                  _ci_run("failure", created_at=datetime(2026, 6, 17, 10, 30)),
+                  _ci_run("success", created_at=datetime(2026, 6, 17, 10, 0)),
+                  _ci_run("success", created_at=datetime(2026, 6, 17, 9, 0))]
     # main-only: both green — merged code is healthy.
-    main_only = [_run("success", date="2026-06-17T08:00:00Z"),
-                 _run("success", date="2026-06-16T08:00:00Z")]
+    main_only = [_ci_run("success", created_at=datetime(2026, 6, 17, 8, 0)),
+                 _ci_run("success", created_at=datetime(2026, 6, 16, 8, 0))]
 
-    def fake_gh_json(args):
-        if args[0] == "run" and "--branch" in args:
-            return main_only
-        if args[0] == "run":
-            return all_branch
-        return []  # pr lists → empty
+    def _list_ci_workflow_runs(*, repo, branch=None, count=20):
+        return main_only if branch else all_branch
 
-    monkeypatch.setattr(ch, "_gh_json", fake_gh_json)
-    monkeypatch.setattr(ch, "reverts_recent", lambda p: 0)
-    monkeypatch.setattr(ch, "count_tests", lambda p: 0)
-    monkeypatch.setattr(ch, "coverage_pct", lambda full: None)
+    _no_library_reads(monkeypatch)
+    monkeypatch.setattr(library_client, "list_ci_workflow_runs", _list_ci_workflow_runs)
     monkeypatch.setattr(ch, "_registry_repos", lambda: [("epsilon", "product")])
 
     row = ch.harvest(now)[0]
     assert row["ci_pass_rate"] == 0.5            # all-branch — dashboard, unchanged
     assert row["ci_pass_rate_main"] == 1.0       # main-only — the alert basis
     assert row["ci_last_main"] == "success"
+
+
+# --- harvest: open PRs, merged counts and coverage from the Library (CQ·180) -
+
+
+def test_harvest_open_prs_and_oldest_age_from_pr_state(monkeypatch):
+    """`open_prs`/`oldest_open_days` come from `GET /signals/pr-state`
+    (`closed_within_days=0`, OPEN rows only), not a merged-PR count."""
+    now = datetime(2026, 6, 17, 12, 0, 0, tzinfo=timezone.utc)
+    _no_library_reads(monkeypatch)
+    monkeypatch.setattr(library_client, "list_pr_state", lambda **kw: [
+        _pr_state_row(number=1, created_at=datetime(2026, 6, 10)),   # 7d
+        _pr_state_row(number=2, created_at=datetime(2026, 5, 18)),   # 30d, oldest
+    ])
+    monkeypatch.setattr(ch, "_registry_repos", lambda: [("epsilon", "product")])
+
+    row = ch.harvest(now)[0]
+    assert row["open_prs"] == 2
+    assert row["oldest_open_days"] == 30
+
+
+def test_harvest_merged_recent_from_pr_merged_counts(monkeypatch):
+    """`merged_recent` comes from `GET /signals/pr-merged-counts`, not from
+    counting rows off `pr-state` — a repo's open-PR read and its merged
+    count are two separate Library reads (CQ·180)."""
+    now = datetime(2026, 6, 17, 12, 0, 0, tzinfo=timezone.utc)
+    _no_library_reads(monkeypatch)
+    monkeypatch.setattr(library_client, "list_pr_merged_counts", lambda **kw: [
+        library_client.PrMergedCount(repo="convivy/epsilon", count=9),
+        library_client.PrMergedCount(repo="convivy/other", count=100),
+    ])
+    monkeypatch.setattr(ch, "_registry_repos", lambda: [("epsilon", "product")])
+
+    row = ch.harvest(now)[0]
+    assert row["merged_recent"] == 9
+
+
+def test_harvest_merged_recent_defaults_to_zero_when_absent(monkeypatch):
+    """A repo absent from `pr-merged-counts` merged none in the window
+    (`library_client.list_pr_merged_counts`'s own contract) — not `None`."""
+    now = datetime(2026, 6, 17, 12, 0, 0, tzinfo=timezone.utc)
+    _no_library_reads(monkeypatch)
+    monkeypatch.setattr(ch, "_registry_repos", lambda: [("epsilon", "product")])
+    row = ch.harvest(now)[0]
+    assert row["merged_recent"] == 0
+
+
+def test_harvest_coverage_divides_the_librarys_percent_by_100(monkeypatch):
+    """The Library's `percent` is 0..100; this column stores a 0..1
+    fraction, matching `fmtPct`'s own ×100 render."""
+    now = datetime(2026, 6, 17, 12, 0, 0, tzinfo=timezone.utc)
+    _no_library_reads(monkeypatch)
+    monkeypatch.setattr(library_client, "list_coverage", lambda **kw: [
+        library_client.CoverageRow(repo="convivy/epsilon", percent=92.69, source="main",
+                                   workflow_run_id=1, head_sha="abc", branch="main",
+                                   artifact_created_at=None, reason=None),
+    ])
+    monkeypatch.setattr(ch, "_registry_repos", lambda: [("epsilon", "product")])
+    row = ch.harvest(now)[0]
+    assert row["coverage"] == 0.9269
+
+
+def test_harvest_coverage_null_with_no_qualifying_row(monkeypatch):
+    """A repo with no coverage row at all (never opted in, or the route's
+    own `percent: null` with a `reason`) harvests `coverage: None`, the same
+    "not wired for this repo" state the page's own `cov-gap` marker renders —
+    never a 0.0 that would read as a real, measured zero."""
+    now = datetime(2026, 6, 17, 12, 0, 0, tzinfo=timezone.utc)
+    _no_library_reads(monkeypatch)
+    monkeypatch.setattr(library_client, "list_coverage", lambda **kw: [
+        library_client.CoverageRow(repo="convivy/epsilon", percent=None, source=None,
+                                   workflow_run_id=None, head_sha=None, branch=None,
+                                   artifact_created_at=None, reason="no qualifying artifact"),
+    ])
+    monkeypatch.setattr(ch, "_registry_repos", lambda: [("epsilon", "product")])
+    row = ch.harvest(now)[0]
+    assert row["coverage"] is None
+
+
+def test_harvest_coverage_null_when_the_repo_has_no_row(monkeypatch):
+    now = datetime(2026, 6, 17, 12, 0, 0, tzinfo=timezone.utc)
+    _no_library_reads(monkeypatch)
+    monkeypatch.setattr(ch, "_registry_repos", lambda: [("epsilon", "product")])
+    row = ch.harvest(now)[0]
+    assert row["coverage"] is None
 
 
 # --- count_reverts (ARCH-180) ------------------------------------------------
@@ -255,31 +380,6 @@ def test_count_tests_none_for_missing_checkout(tmp_path):
     assert ch.count_tests(tmp_path / "does-not-exist") is None
 
 
-# --- parse_coverage_pct (the coverage artifact contract) ---------------------
-
-
-def test_parse_coverage_pct_coverage_py_native():
-    # coverage.py's `coverage json` shape — uploaded as-is by Python repos
-    text = '{"meta": {"version": "7.6"}, "totals": {"percent_covered": 87.34, "num_statements": 500}}'
-    assert ch.parse_coverage_pct(text) == 0.8734
-
-
-def test_parse_coverage_pct_simple_contract():
-    # the tool-agnostic {"pct": N} shape for non-pytest stacks
-    assert ch.parse_coverage_pct('{"pct": 72}') == 0.72
-
-
-def test_parse_coverage_pct_full_and_zero():
-    assert ch.parse_coverage_pct('{"pct": 100}') == 1.0
-    assert ch.parse_coverage_pct('{"totals": {"percent_covered": 0}}') == 0.0
-
-
-def test_parse_coverage_pct_rejects_malformed_or_out_of_range():
-    for bad in ('', 'not json', '[]', '{}', '{"totals": {}}',
-                '{"pct": "high"}', '{"pct": 150}', '{"pct": -3}', '{"other": 5}'):
-        assert ch.parse_coverage_pct(bad) is None
-
-
 # --- history accumulation (the trend data layer) -----------------------------
 
 
@@ -401,6 +501,45 @@ def test_render_no_stalled_banner_for_a_fresh_harvest():
     assert 'class="stalled-banner"' not in html
 
 
+# --- deploy_fresh: the deploy-stall banner (CQ·196) --------------------------
+
+
+def test_render_shows_deploy_stall_banner_when_stalled():
+    fresh = ds.Freshness(text="stall began 2026-11-01 12:00 MST", stalled=True,
+                         cadence="within 30 minutes of a merge to main", reason="r")
+    html = ch.render([_row("agent-platform")], [], deploy_fresh=fresh)
+    assert 'class="stalled-banner"' in html
+    assert "agent-platform" in html  # the banner sits above the data, not instead of it
+
+
+def test_render_no_deploy_stall_banner_when_clear():
+    fresh = ds.Freshness(text="", stalled=False)
+    html = ch.render([_row("agent-platform")], [], deploy_fresh=fresh)
+    assert 'class="stalled-banner"' not in html
+
+
+def test_render_omits_the_deploy_banner_entirely_when_not_passed():
+    """Every existing caller of `render()` passes no `deploy_fresh` — this
+    pins that the new parameter changes nothing for them."""
+    html = ch.render([_row("agent-platform")], [])
+    assert 'class="stalled-banner"' not in html
+
+
+def test_live_html_shows_the_deploy_stall_banner(tmp_path, monkeypatch):
+    registry = tmp_path / "projects.json"
+    registry.write_text(json.dumps({"_meta": {}, "bosun": {"repos": ["agent-platform"]}}))
+    monkeypatch.setenv("PROJECTS_JSON", str(registry))
+    library_fake.patch(monkeypatch)
+    _seed_memory(repos=[_row("agent-platform")], history=[])
+    monkeypatch.setattr(ch.deploy_stall, "freshness",
+                        lambda: ds.Freshness(text="stalled", stalled=True,
+                                             cadence="c", reason="r"))
+
+    html = ch.live_html(frozenset({"bosun"}))
+
+    assert 'class="stalled-banner"' in html
+
+
 def test_nav_is_styled():
     """After migrating to ds.nav_component, the old topnav class is gone.
     The Atelier nav renders class="atelier-nav" with aria-current="page" on
@@ -422,21 +561,36 @@ def test_nav_is_styled():
 # --- live_html scoping (E19·3, issue_01M35K5EAZD85FBYXEBQVRKVZV) ------------
 
 
+def _seed_memory(*, asof="2026-06-02T00:00:00Z", repos=None, history=None):
+    """Register one code-health memory in the shape `build()` writes —
+    `library_fake.seed_signal`'s own `content` blob, read back by
+    `_latest_record()` through `get_signal_blob`."""
+    content = json.dumps({"snapshot": {"asof": asof, "repos": repos or []},
+                          "history": history or []})
+    return library_fake.seed_signal(
+        id="sig_ch1", source=ch.MEMORY_SOURCE, kind=ch.MEMORY_KIND,
+        actor="code-health-build", ingested_by="orient-agent",
+        product=ch.MEMORY_PRODUCT, privacy_class="internal",
+        content=content, meta={"generated_at": asof})
+
+
 def test_live_html_scopes_rows_and_history_to_the_viewer(tmp_path, monkeypatch):
     """A viewer scoped to one of two projects sees only that project's repo
     row and trend history — the other repo never appears, in the embedded
     JSON or the trend table. A viewer holding both projects sees both. The
     repo `agent-platform` belongs to project `bosun`, as in the real
-    registry, so a filter against the slug would drop it."""
+    registry, so a filter against the slug would drop it. Backed by a
+    Library stub (`library_fake`), not the old files — `/health` renders the
+    same rows from the stub as it did from `SNAPSHOT`/`HISTORY`."""
     registry = tmp_path / "projects.json"
     registry.write_text(json.dumps({"_meta": {}, "alpha": {"repos": ["alpha"]},
                                     "bosun": {"repos": ["agent-platform"]}}))
     monkeypatch.setenv("PROJECTS_JSON", str(registry))
+    library_fake.patch(monkeypatch)
     rows = [_row("alpha", test_count=10), _row("agent-platform", test_count=20)]
     history = [ch.history_record(_row("alpha", test_count=10), "2026-06-01"),
               ch.history_record(_row("agent-platform", test_count=20), "2026-06-01")]
-    monkeypatch.setattr(ch, "load_snapshot", lambda: ("2026-06-02T00:00:00Z", rows))
-    monkeypatch.setattr(ch, "load_history", lambda: history)
+    _seed_memory(repos=rows, history=history)
 
     scoped = ch.live_html(frozenset({"alpha"})).replace(" ", "")
     assert '"repo":"alpha"' in scoped
@@ -451,22 +605,205 @@ def test_live_html_scopes_rows_and_history_to_the_viewer(tmp_path, monkeypatch):
     assert '"repo":"agent-platform"' in both
 
 
+def test_live_html_request_path_never_opens_a_file(tmp_path, monkeypatch):
+    """The request path reads the Library, never `HISTORY`. The constant is
+    pointed at a path nothing has written — were `live_html()` to still open
+    it, it would read nothing and the row below would never reach the page;
+    reading it proves the render came from the Library stub instead."""
+    registry = tmp_path / "projects.json"
+    registry.write_text(json.dumps({"_meta": {}, "bosun": {"repos": ["agent-platform"]}}))
+    monkeypatch.setenv("PROJECTS_JSON", str(registry))
+    monkeypatch.setattr(ch, "HISTORY", tmp_path / "does-not-exist" / "health-history.jsonl")
+    library_fake.patch(monkeypatch)
+    _seed_memory(repos=[_row("agent-platform", test_count=20)],
+                history=[ch.history_record(_row("agent-platform", test_count=20), "2026-06-01")])
+
+    html = ch.live_html(frozenset({"bosun"}))
+    assert "agent-platform" in html
+
+
 def test_build_writes_an_empty_static_fallback_naming_no_repo(tmp_path, monkeypatch):
     """server.py serves site/health.html to ANY viewer whose live render
     throws, before scope is known to this file at all — so the fallback
     `build()` writes must name no repo, even though `build()`'s harvest still
-    sees both (the data store `live_html()` reads is unaffected)."""
+    sees both (the memory `live_html()` reads is unaffected)."""
+    calls = []
     monkeypatch.setattr(ch, "OUT", tmp_path)
-    monkeypatch.setattr(ch, "SNAPSHOT", tmp_path / "health.json")
-    history_path = tmp_path / "health-history.jsonl"
-    monkeypatch.setattr(ch, "HISTORY", history_path)
-    monkeypatch.setattr(ch, "load_history", lambda path=history_path: [])
+    monkeypatch.setattr(ch, "HISTORY", tmp_path / "health-history.jsonl")
     monkeypatch.setattr(ch, "harvest", lambda now: [_row("repo-alpha"), _row("repo-beta")])
+    monkeypatch.setattr(library_client, "create_signal",
+                        lambda **kw: calls.append(kw) or ("sig_ch1", False, None))
 
     ch.build()
 
     fallback = (tmp_path / "health.html").read_text()
     assert "repo-alpha" not in fallback and "repo-beta" not in fallback
     assert "Live view unavailable" in fallback
-    snapshot = (tmp_path / "health.json").read_text()
-    assert "repo-alpha" in snapshot and "repo-beta" in snapshot  # the data store itself is unaffected
+    repos = [r["repo"] for r in json.loads(calls[0]["content"])["snapshot"]["repos"]]
+    assert repos == ["repo-alpha", "repo-beta"]  # the memory itself is unaffected
+
+
+def test_build_writes_no_health_json(tmp_path, monkeypatch):
+    """`bin/metric-alerts` reads the code-health memory (the Bosun's CQ·656),
+    and nothing else reads `agent-runs/scorecard/health.json`, so `build()`
+    must not write it anywhere. Every `Path.write_text` is recorded; the
+    fallback page and the history file in the list are the positive control
+    that the recorder sees `build()`'s writes at all."""
+    import pathlib
+
+    written = []
+    real_write_text = pathlib.Path.write_text
+
+    def _recording_write_text(self, *args, **kwargs):
+        written.append(self)
+        return real_write_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "write_text", _recording_write_text)
+    monkeypatch.setattr(ch, "OUT", tmp_path)
+    monkeypatch.setattr(ch, "HISTORY", tmp_path / "health-history.jsonl")
+    monkeypatch.setattr(ch, "harvest", lambda now: [_row("repo-alpha")])
+    monkeypatch.setattr(library_client, "create_signal", lambda **kw: ("sig_ch1", False, None))
+
+    ch.build()
+
+    names = {p.name for p in written}
+    assert {"health.html", "health-history.jsonl"} <= names
+    assert "health.json" not in names
+
+
+# --- build() records a memory ---
+
+
+def test_build_records_a_memory_with_the_snapshot_and_history(tmp_path, monkeypatch):
+    """One memory per run: source/kind naming the report, `convivy-orient`,
+    internal privacy, the agent credential (no `human_reserved`, no
+    `acting_human`), a `content` blob holding the snapshot + history, and
+    `meta` carrying the generated time — and the local history file each run
+    merges into is still written."""
+    calls = []
+
+    def _fake_create_signal(**kwargs):
+        calls.append(kwargs)
+        return "sig_ch1", False, None
+
+    monkeypatch.setattr(ch, "OUT", tmp_path)
+    monkeypatch.setattr(ch, "HISTORY", tmp_path / "health-history.jsonl")
+    monkeypatch.setattr(ch, "harvest", lambda now: [_row("repo-alpha")])
+    monkeypatch.setattr(library_client, "create_signal", _fake_create_signal)
+
+    ch.build()
+
+    assert len(calls) == 1
+    kw = calls[0]
+    # The literal kind on purpose: bin/metric-alerts reads this kind too.
+    assert kw["source"] == "code-health" and kw["kind"] == "code-health-report"
+    assert kw["product"] == ch.MEMORY_PRODUCT
+    assert kw["privacy_class"] == "internal"
+    assert kw.get("acting_human") is None
+    assert kw.get("human_reserved", False) is False
+    data = json.loads(kw["content"])
+    assert data["snapshot"]["repos"][0]["repo"] == "repo-alpha"
+    assert data["history"][0]["repo"] == "repo-alpha"
+    assert kw["meta"]["generated_at"]
+
+    assert "repo-alpha" in (tmp_path / "health-history.jsonl").read_text()
+
+
+def test_build_merges_into_the_history_file_when_no_memory_exists_yet(tmp_path, monkeypatch):
+    """The first run after deploy has no memory to read. It must merge into the
+    existing history file, or it would overwrite that file and record a memory
+    holding one day of trend data."""
+    calls = []
+
+    def _fake_create_signal(**kwargs):
+        calls.append(kwargs)
+        return "sig_ch1", False, None
+
+    history = tmp_path / "health-history.jsonl"
+    old = {"date": "2020-01-01", "repo": "repo-alpha", "test_count": 7}
+    history.write_text(json.dumps(old) + "\n")
+    monkeypatch.setattr(ch, "OUT", tmp_path)
+    monkeypatch.setattr(ch, "HISTORY", history)
+    monkeypatch.setattr(ch, "harvest", lambda now: [_row("repo-alpha")])
+    monkeypatch.setattr(library_client, "create_signal", _fake_create_signal)
+
+    ch.build()
+
+    assert "2020-01-01" in history.read_text()
+    assert any(h["date"] == "2020-01-01" for h in json.loads(calls[0]["content"])["history"])
+
+
+def test_build_fails_when_recording_the_memory_fails(tmp_path, monkeypatch):
+    """A failed memory write must fail the job visibly — the same posture a
+    failed Library read inside `harvest()` already has — never swallowed so
+    the scheduled run reports success with nothing recorded."""
+    monkeypatch.setattr(ch, "OUT", tmp_path)
+    monkeypatch.setattr(ch, "HISTORY", tmp_path / "health-history.jsonl")
+    monkeypatch.setattr(ch, "harvest", lambda now: [_row("repo-alpha")])
+
+    def _boom(**kwargs):
+        raise RuntimeError("Library unreachable")
+
+    monkeypatch.setattr(library_client, "create_signal", _boom)
+
+    with pytest.raises(RuntimeError, match="Library unreachable"):
+        ch.build()
+
+
+# --- a forged memory cannot inject markup into /health ------------------------
+#
+# Any holder of the agent credential can write the newest code-health memory, and
+# the page's own script builds its tables with innerHTML. This runs that script in
+# node, because a text assertion on the template would pass with one sink missed.
+
+_HOSTILE = "<img src=x onerror=alert(1)>"
+
+
+def _health_innerhtml_under_a_forged_memory():
+    # `test_count` stays a number: `render()` sums it, so a string there raises in
+    # Python and the page takes its fallback before any of this script runs.
+    rows = [_row("alpha", kind=_HOSTILE, ci_last=_HOSTILE,
+                 coverage=None, open_prs=_HOSTILE, oldest_open_days=_HOSTILE,
+                 merged_recent=_HOSTILE, reverts_recent=_HOSTILE)]
+    history = [{"repo": _HOSTILE, "date": f"2026-06-0{d}{_HOSTILE}", "test_count": 1}
+               for d in (1, 2)]
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not available to exercise the code health page JS")
+    page = ch.render(rows, history)
+    script = re.search(r"<script>\s*(const ROWS = .*?)</script>", page, re.S).group(1)
+    stub = """
+const els = {};
+function el(key){ return els[key] = els[key] || {
+  innerHTML: "", style: {}, dataset: {}, hidden: false,
+  closest(){ return el("wrap"); }, setAttribute(){}, addEventListener(){} }; }
+const document = {
+  getElementById: el, querySelector: el, querySelectorAll(){ return []; } };
+const _ds = { readUrlState(){ return {}; }, writeUrlState(){}, onUrlState(){} };
+"""
+    driver = """
+const out = {};
+state.view = "table"; draw(); out.table = els["#tbl tbody"].innerHTML;
+out.cards = els["cards"].innerHTML; out.chips = els["kinds"].innerHTML;
+state.view = "trends"; draw(); out.trends = els["trendwrap"].innerHTML;
+console.log(JSON.stringify(out));
+"""
+    done = subprocess.run([node, "-e", stub + script + driver], capture_output=True,
+                          text=True, timeout=10)
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout)
+
+
+def test_a_forged_memory_reaches_no_sink_as_markup():
+    html = _health_innerhtml_under_a_forged_memory()
+    for sink, text in html.items():
+        assert "<img" not in text, sink
+    # The value still renders as text, so the assertion above is not passing on
+    # an empty table.
+    for sink in ("table", "chips", "trends"):
+        assert "&lt;img" in html[sink], sink
+    assert "&lt;img" in html["cards"]
+
+
+def test_the_coverage_gap_marker_stays_markup():
+    assert '<sup class="cov-gap"' in _health_innerhtml_under_a_forged_memory()["table"]

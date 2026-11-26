@@ -146,6 +146,7 @@ def test_nav_component_scope_line_placeholder_full_tier_only():
 def test_nav_component_hides_full_only_for_contractor():
     html = ds.nav_component("/", tier="contractor")
     assert "Dashboards" not in html
+    assert "Projects" not in html
     assert "Chart House" not in html
     assert "Archives" not in html
     assert "Knowledge base" not in html
@@ -530,6 +531,26 @@ def test_stat_card_with_delta():
     assert "up" in html  # delta_dir class
 
 
+def test_glance_tile_carries_label_value_note_href_and_state():
+    html = ds.glance_tile("Course", "3 / 8", "1 awaits you", "warn", "#course")
+    assert "Course" in html and "3 / 8" in html and "1 awaits you" in html
+    assert 'href="#course"' in html
+    assert 'class="glance-tile gt-warn"' in html
+    assert 'data-state="warn"' in html
+
+
+def test_glance_tile_falls_back_to_muted_for_an_unknown_state():
+    html = ds.glance_tile("Spend", "$1.00", "7 days", "bogus", "#spend")
+    assert 'class="glance-tile gt-muted"' in html
+    assert 'data-state="muted"' in html
+
+
+def test_glance_tile_escapes_its_content():
+    html = ds.glance_tile("<b>x</b>", "<i>y</i>", "<u>z</u>", "ok", "#x\"onclick=alert(1)")
+    assert "<b>" not in html and "<i>" not in html and "<u>" not in html
+    assert 'href="#x&quot;onclick=alert(1)"' in html
+
+
 def test_page_shell_is_full_html():
     html = ds.page_shell(title="Test", nav_html="<nav>test</nav>", body="<p>Hello</p>")
     assert "<!doctype html>" in html.lower() or "<!DOCTYPE html>" in html
@@ -851,32 +872,68 @@ def test_chart_house_lands_on_its_own_base_page_not_roster_or_issues():
     assert "/engineering/issues" not in rail
 
 
-def test_crews_is_its_own_top_level_area_with_roster_moved_in():
-    """Crews (issue_01M08YM8MTNSTAEG1NV7E2GYRV) is a new rail entry, not
-    nested under Chart House — it deliberately overlaps Chart House,
-    Dashboards and the knowledge base, so it doesn't subordinate to any one
-    of them. Roster moves here from Chart House's sub-nav, resolving the
-    "Roster's fate is tied to Crews" note that stood since the nav reshape."""
+def test_projects_is_its_own_top_level_area_with_crews_and_roster_moved_in():
+    """Crews (issue_01M08YM8MTNSTAEG1NV7E2GYRV) was a new rail entry, not
+    nested under Chart House — it deliberately overlapped Chart House,
+    Dashboards and the knowledge base, so it didn't subordinate to any one
+    of them. Superseded 2026-11-15 (design-critic problem 1, the operator approved):
+    Crews leaves the rail for Projects instead — a crew is the agent side
+    of a project, so it subordinates cleanly there — taking Past runs,
+    Roster and Policy with it into `_PROJECTS_SUBNAV`, which replaces
+    `_CREWS_SUBNAV`."""
     rail = dict((h, lbl) for h, lbl in ds._DEFAULT_LINKS)
-    assert rail.get("/crews") == "Crews"
-    assert "/crews" in ds._FULL_ONLY_LINKS
+    assert rail.get("/projects") == "Projects"
+    assert "/crews" not in rail
+    assert "/projects" in ds._FULL_ONLY_LINKS
 
-    crews_subnav = [h for h, _ in ds._CREWS_SUBNAV]
-    assert crews_subnav[0] == "/crews", "the base page leads its own sub-strip"
-    assert "/engineering/roster" in crews_subnav
+    projects_subnav = [h for h, _ in ds._PROJECTS_SUBNAV]
+    assert projects_subnav[0] == "/projects", "the project index leads its own sub-strip"
+    assert projects_subnav[1] == "/crews", "Crews follows, the agent side of a project"
+    assert "/engineering/roster" in projects_subnav
+    assert "/engineering/policy" in projects_subnav
 
     chart_house_subnav = [h for h, _ in ds._CHART_HOUSE_SUBNAV]
     assert "/engineering/roster" not in chart_house_subnav
+    assert "/projects" not in chart_house_subnav, "Projects led its own area now, not Chart House's subnav"
 
 
-def test_engineering_roster_resolves_to_the_crews_area_not_chart_house():
+def test_engineering_roster_resolves_to_the_projects_area_not_chart_house():
     """The one page that moved OUT of the Chart House sub-nav while keeping
     an /engineering-prefixed URL — _active_area's generic prefix fallback
     would otherwise still catch it and misroute to Chart House."""
     html = ds.nav_component("/engineering/roster", "full")
-    assert 'href="/crews" aria-current="page"' in html
-    assert 'aria-label="Crews navigation"' in html
+    assert 'href="/projects" aria-current="page"' in html
+    assert 'aria-label="Projects navigation"' in html
     assert 'href="/engineering/roster" aria-current="page"' in html
+
+
+def test_engineering_policy_resolves_to_the_projects_area():
+    html = ds.nav_component("/engineering/policy", "full")
+    assert 'href="/projects" aria-current="page"' in html
+    assert 'aria-label="Projects navigation"' in html
+    assert 'href="/engineering/policy" aria-current="page"' in html
+
+
+def test_crews_and_its_past_runs_page_resolve_to_the_projects_area():
+    for page in ("/crews", "/crews/runs"):
+        html = ds.nav_component(page, "full")
+        assert 'href="/projects" aria-current="page"' in html, page
+        assert 'aria-label="Projects navigation"' in html, page
+        assert f'href="{page}" aria-current="page"' in html, page
+
+
+def test_projects_index_and_a_unit_page_resolve_to_the_projects_area():
+    html = ds.nav_component("/projects", "full")
+    assert 'href="/projects" aria-current="page"' in html
+    assert 'aria-label="Projects navigation"' in html
+
+    html = ds.nav_component("/projects/alpha", "full")
+    assert 'href="/projects" aria-current="page"' in html
+    assert 'aria-label="Projects navigation"' in html
+    # the subnav carries five fixed labels only, never a project name
+    # (tier is a security boundary, ARCH-228) — /projects/alpha itself lights
+    # the Projects primary, not a subnav entry of its own.
+    assert "alpha" not in html.split('aria-label="Projects navigation"', 1)[1]
 
 
 def test_the_chart_house_strip_reads_as_overview_then_the_work_lifecycle():
@@ -917,6 +974,7 @@ def test_a_contractor_sees_no_chart_house_entry():
     must still not see the area at all."""
     html = ds.nav_component("/", "contractor")
     assert "/chart-house" not in html
+    assert "/projects" not in html
     assert "/crews" not in html
     assert "/engineering/issues" not in html
     assert "/engineering/roster" not in html
@@ -941,21 +999,24 @@ def test_dashboards_subnav_pinned_set_still_shows_spending_and_security():
 def test_default_nav_matches_the_vaults_mirror():
     # Dashboards moved between Home and Chart House (the operator, 2026-08-28 —
     # issue_01M15C638Q3VPF38PNJAM1DGQV); see
-    # test_dashboards_sits_between_home_and_chart_house below for the
-    # dedicated regression.
+    # test_dashboards_and_projects_sit_between_home_and_chart_house below for
+    # the dedicated regression. Projects took Crews' rail slot 2026-11-15
+    # (design-critic problem 1, the operator approved).
     labels = [lbl for _, lbl in ds._DEFAULT_LINKS]
-    assert labels == ["Home", "Dashboards", "Chart House", "Crews", "Archives",
+    assert labels == ["Home", "Dashboards", "Projects", "Chart House", "Archives",
                       "Documents"]
     assert "Products" not in labels
+    assert "Crews" not in labels
     assert "Reading Room" not in labels
     assert "Writing Desk" not in labels
     assert "Knowledge base" not in labels
 
 
-def test_dashboards_sits_between_home_and_chart_house():
+def test_dashboards_and_projects_sit_between_home_and_chart_house():
     labels = [lbl for _, lbl in ds._DEFAULT_LINKS]
     assert labels.index("Dashboards") == labels.index("Home") + 1
-    assert labels.index("Chart House") == labels.index("Dashboards") + 1
+    assert labels.index("Projects") == labels.index("Dashboards") + 1
+    assert labels.index("Chart House") == labels.index("Projects") + 1
 
 
 def test_active_area_unaffected_by_the_dashboards_reorder():
@@ -966,7 +1027,8 @@ def test_active_area_unaffected_by_the_dashboards_reorder():
     assert ds._active_area("/overview") == "/overview"
     assert ds._active_area("/spending") == "/overview"
     assert ds._active_area("/chart-house") == "/chart-house"
-    assert ds._active_area("/crews") == "/crews"
+    assert ds._active_area("/projects") == "/projects"
+    assert ds._active_area("/crews") == "/projects"
     assert ds._active_area("/archives") == "/archives"
     assert ds._active_area("/reference") == "/reference"
 
@@ -979,6 +1041,20 @@ def test_narrow_tier_rail_is_untouched():
     assert labels == ["Home", "Reading Room", "Writing Desk"]
     for href, _ in ds._NARROW_LINKS:
         assert href not in ds._FULL_ONLY_LINKS
+
+
+def test_narrow_tier_never_gains_projects_or_its_subnav():
+    """Tier is a security boundary (ARCH-228): the Projects move must not
+    hand the narrow tier a new entry. Checked against every page a
+    contractor can reach, since `nav_component`'s subnav gate is
+    `if tier != "full": pass` ahead of the whole elif chain — a page that
+    skipped it would leak here first."""
+    for current in ("/", "/room", "/writing-desk", "/projects",
+                    "/projects/alpha", "/crews", "/engineering/roster"):
+        html = ds.nav_component(current, "contractor")
+        assert "Projects" not in html, current
+        assert "/projects" not in html, current
+        assert "atelier-subnav" not in html, current
 
 
 def test_documents_has_a_subnav_with_exactly_the_four_document_surfaces():

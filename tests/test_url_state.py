@@ -8,6 +8,7 @@ import json
 
 import design_system as ds
 import dashboard_build as db
+import library_fake
 import velocity_build as vb
 import code_health_build as ch
 
@@ -55,19 +56,29 @@ def test_page_shell_embeds_url_state_js():
     assert "window._ds" in html
 
 
+def _serve_history_file(monkeypatch, directory):
+    """Serve `directory/history.jsonl`, read when the panel renders, as the
+    newest `cost-history` memory's rows, standing in for the Library read
+    (CQ·181) the way these tests used to point `COST_DIR` at a directory."""
+    path = directory / "history.jsonl"
+    monkeypatch.setattr(db, "_load_cost_history", lambda: [
+        json.loads(line) for line in (path.read_text().splitlines() if path.exists() else [])
+        if line.strip()])
+
+
 # ---------------------------------------------------------------------------
 # Spending dashboard
 # ---------------------------------------------------------------------------
 
 
 def _spending_html(tmp_path, monkeypatch):
-    monkeypatch.setattr(db, "COST_DIR", tmp_path)
-    (tmp_path / "latest.json").write_text(json.dumps({
+    _serve_history_file(monkeypatch, tmp_path)
+    monkeypatch.setattr(db, "load_latest_snapshot", lambda: {
         "date": "2026-06-20", "generated_at": "2026-06-20T12:00:00",
         "total": 5.0, "anthropic_total": 5.0, "gateway_total": 0.0,
         "apps_total": 0.0, "fable": 0.0,
         "by_model": [{"model": "claude-opus-4-8", "cost": 5.0, "kind": "est"}],
-    }))
+    })
     (tmp_path / "history.jsonl").write_text(
         json.dumps({"date": "2026-06-20", "total": 5.0, "anthropic_total": 5.0,
                     "gateway_total": 0.0, "apps_total": 0.0, "fable": 0.0,
@@ -107,7 +118,16 @@ def test_spending_init_and_subscribe(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_cost_perf_embeds_url_state_functions():
+def _no_outcomes(monkeypatch):
+    """`cost_performance_render` always calls `_load_outcomes()`, now a
+    Library read (CQ·181); stub it to "none recorded" since these tests
+    only care about the scorecard table's URL-state markup."""
+    monkeypatch.setattr(db, "_load_outcomes",
+                        lambda: {"outcome_count": 0, "outcomes": [], "generated_at": None})
+
+
+def test_cost_perf_embeds_url_state_functions(monkeypatch):
+    _no_outcomes(monkeypatch)
     html = db.cost_performance_render([])
     assert "currentStateToParams" in html
     assert "applyUrlState" in html
@@ -115,24 +135,28 @@ def test_cost_perf_embeds_url_state_functions():
     assert "_ds.onUrlState" in html
 
 
-def test_cost_perf_url_param_names():
+def test_cost_perf_url_param_names(monkeypatch):
+    _no_outcomes(monkeypatch)
     html = db.cost_performance_render([])
     for name in ("p.win", "p.group", "p.product", "p.provider", "p.view", "p.sort", "p.dir"):
         assert name in html, f"Missing param: {name}"
 
 
-def test_cost_perf_writes_url_on_handlers():
+def test_cost_perf_writes_url_on_handlers(monkeypatch):
+    _no_outcomes(monkeypatch)
     html = db.cost_performance_render([])
     assert "_ds.writeUrlState(currentStateToParams(),false)" in html
 
 
-def test_cost_perf_init_normalize_subscribe():
+def test_cost_perf_init_normalize_subscribe(monkeypatch):
+    _no_outcomes(monkeypatch)
     html = db.cost_performance_render([])
     assert "_ds.writeUrlState(currentStateToParams(),true)" in html
     assert "_ds.onUrlState(function(s)" in html
 
 
-def test_cost_perf_reflect_chips_function():
+def test_cost_perf_reflect_chips_function(monkeypatch):
+    _no_outcomes(monkeypatch)
     html = db.cost_performance_render([])
     assert "reflectChips" in html
 
@@ -143,21 +167,25 @@ def test_cost_perf_reflect_chips_function():
 
 
 def _velocity_html(tmp_path, monkeypatch):
-    p = tmp_path / "velocity.json"
-    p.write_text(json.dumps({
-        "generated_at": "2026-06-20T12:00:00",
-        "bucket_order": ["Alpha"],
-        "notes": [],
-        "windows": {"30": {"total": {"commits": 5, "prs_merged": 3, "features": 1,
-                                      "loc_net": 100, "reverts": 0, "adrs": 0, "arch": 0,
-                                      "change_failure_rate": 0.0, "ci_first_pass_pct": 100.0,
-                                      "survival_pct": None},
-                            "buckets": {"Alpha": {"commits": 5, "prs_merged": 3, "features": 1,
-                                                  "loc_net": 100, "reverts": 0, "adrs": 0, "arch": 0,
-                                                  "change_failure_rate": 0.0, "ci_first_pass_pct": 100.0,
-                                                  "survival_pct": None}}}},
-    }))
-    monkeypatch.setattr(vb, "DATA_PATH", p)
+    library_fake.patch(monkeypatch)
+    monkeypatch.setattr(vb, "_history_blob_cache", {})
+    library_fake.seed_signal(
+        id="sig_vel_report", source="velocity-report", kind=vb.MEMORY_KIND,
+        actor="velocity-report", ingested_by="bosun-agent", product="platform",
+        privacy_class="internal", content=json.dumps({
+            "generated_at": "2026-06-20T12:00:00",
+            "index_window": 30,
+            "bucket_order": ["Alpha"],
+            "notes": [],
+            "windows": {"30": {"total": {"commits": 5, "prs_merged": 3, "features": 1,
+                                          "loc_net": 100, "reverts": 0, "adrs": 0, "arch": 0,
+                                          "change_failure_rate": 0.0, "ci_first_pass_pct": 100.0,
+                                          "survival_pct": None},
+                                "buckets": {"Alpha": {"commits": 5, "prs_merged": 3, "features": 1,
+                                                      "loc_net": 100, "reverts": 0, "adrs": 0, "arch": 0,
+                                                      "change_failure_rate": 0.0, "ci_first_pass_pct": 100.0,
+                                                      "survival_pct": None}}}},
+        }))
     return vb.render(vb.load(), frozenset({"alpha"}), True)
 
 

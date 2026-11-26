@@ -1,4 +1,5 @@
-"""activity_build — the /activity session-activity log (ARCH-191 / ARCH-239 item-2).
+"""activity_build — the /activity session-activity log (ARCH-191 / ARCH-239 item-2;
+CQ·182: reads the Library instead of agent-runs/activity/sessions.json).
 
 A windowed table of every agentic session — one row per top-level dispatch (an overnight
 orchestrator, a full-monty drain, an interactive co's agentctl spawn, or a co session's
@@ -6,11 +7,18 @@ captured Task-tool subagents) — that expands into its full dispatch tree: ever
 worker with its agent, model, duration, cost, turns, and outcome. Cost is summed down the
 whole parent->child chain by the cost_join engine in agent-platform.
 
-Data source: the agent-activity-report producer writes ~/Convivy/agent-runs/activity/
-sessions.json every 15 min (cost_join over the run-dir corpus). This page reads that
-snapshot at request time (ARCH-182), embeds it, and filters client-side by window —
-matching the date-picker UX of the other dashboards (ARCH-191). The snapshot is at most
-~15 min stale; live in-flight cost is a later pass.
+Data source: agent-activity-report (agent-platform) records a session-activity summary
+in the Archives every 15 min (cost_join over the run-dir corpus) as an
+`activity-sessions-summary` memory, with each session's dispatch tree (`nodes`) removed and
+a `has_worker_tree` boolean added in its place. This page reads the newest one at request
+time (ARCH-182), one Library call per render, embeds it, and filters client-side by
+window — matching the date-picker UX of the other dashboards (ARCH-191). The summary is at
+most ~15 min stale; live in-flight cost is a later pass. A Library outage renders the page
+as unavailable rather than an empty table that would read as no sessions.
+
+A session's own dispatch tree is recorded separately, as an `activity-session-tree` memory
+each time it changes (every version kept) — `session_nodes` below walks those newest-first
+for the one session a reader expanded, fetched only on expand (issue_01M388E7WD8C83T5430YS88EJG).
 
 Known gap surfaced inline: an interactive co session's OWN main-loop cost is not yet in
 the corpus (it lives in ~/.claude/projects, not a run-dir), so those rows show captured
@@ -23,16 +31,26 @@ still learn that Total cost and Avg / session undercount those sessions
 from __future__ import annotations
 
 import json
-from pathlib import Path
+import logging
 
 import crew_registry
 import design_system as ds
+import library_client
 import orient_time
 from paths import STATE_ROOT
 
-ACTIVITY_FILE = Path.home() / "Convivy" / "agent-runs" / "activity" / "sessions.json"
+_logger = logging.getLogger(__name__)
 
-# agent-activity-report (agent-platform) writes this snapshot every 15 minutes
+# The two memory kinds agent-activity-report records (platform's own naming,
+# issue_01M6DZKVJTMB9EDTQZYX284DDV comment 6802), both under product "platform"
+# since this is the Bosun's own fleet-wide report, not one scoped to this repo.
+SUMMARY_KIND = "activity-sessions-summary"
+TREE_KIND = "activity-session-tree"
+MEMORY_PRODUCT = "platform"
+
+_EMPTY_SNAPSHOT = {"generated_at": None, "session_count": 0, "sessions": []}
+
+# agent-activity-report (agent-platform) records a summary every 15 minutes
 # (the agent-activity-report job's plist fires at :02/:17/:32/:47 past the hour)
 # — a fixed, frequent cadence, so a couple of missed cycles is already a real
 # signal rather than weekend noise, unlike a once-daily harvest.
@@ -41,10 +59,19 @@ _EXPECTED_CADENCE = "every 15 minutes"
 
 
 def _load_snapshot() -> dict:
-    try:
-        return json.loads(ACTIVITY_FILE.read_text())
-    except (FileNotFoundError, json.JSONDecodeError):
-        return {"generated_at": None, "session_count": 0, "sessions": []}
+    """The newest `activity-sessions-summary` memory — one Library read (a
+    listing plus its blob), `code_health_build._latest_record`'s own pattern.
+    The empty shape before the first report has ever landed; a Library outage
+    is not caught here and propagates, matching every other read in
+    `library_client` — `live_html` is where that becomes "unavailable" rather
+    than this empty-but-healthy shape."""
+    sigs = library_client.list_signals(kind=[SUMMARY_KIND], product=MEMORY_PRODUCT, cap=1)
+    if not sigs:
+        return dict(_EMPTY_SNAPSHOT)
+    blob = library_client.get_signal_blob(sigs[0].id)
+    if not blob:
+        return dict(_EMPTY_SNAPSHOT)
+    return json.loads(blob)
 
 
 def freshness(snap: dict) -> ds.Freshness:
@@ -88,24 +115,45 @@ def scoped_snapshot(scope: frozenset[str], whole_fleet: bool) -> dict:
 
 
 def live_html(scope: frozenset[str] = frozenset(), whole_fleet: bool = True) -> str:
-    """Render the /activity page from the current snapshot at request time,
-    restricted to `scope` (E19·4, issue_01M35K5JQ7Z7MHYZGWRSB5F85M): a
+    """Render the /activity page from the newest recorded summary at request
+    time, restricted to `scope` (E19·4, issue_01M35K5JQ7Z7MHYZGWRSB5F85M): a
     session whose product is outside `scope` never reaches the embedded
     JSON, so it cannot appear in the table, the product filter chips, or the
-    totals the page computes client-side from that same embed."""
-    return _render(scoped_snapshot(scope, whole_fleet))
+    totals the page computes client-side from that same embed.
+
+    A Library outage (`library_client.LIBRARY_READ_ERRORS`) renders the
+    distinct "unavailable" page rather than an empty table, which would read
+    as no sessions logged; any other exception is a bug and is left to
+    propagate to `server.py`'s own static-fallback catch."""
+    try:
+        snap = scoped_snapshot(scope, whole_fleet)
+    except library_client.LIBRARY_READ_ERRORS as exc:
+        _logger.warning("activity_build: summary read failed (%s) — "
+                        "/activity is unavailable this render", exc)
+        return _unavailable_html()
+    return _render(snap)
 
 
-def thin(snap: dict) -> dict:
-    """`snap` with each session's `nodes` (its dispatch tree) removed.
+def _unavailable_html() -> str:
+    """/activity's own "unavailable" render (E23): a Library outage must
+    read distinctly from "no sessions logged" — see `live_html`."""
+    body = ('<div class="page-head"><h1>Session activity</h1></div>'
+           + ds.error_state("Session activity is unavailable — the Library could not be reached."))
+    return ds.page_shell(title="session activity",
+                         nav_html=ds.nav_component("/activity", "full"),
+                         body=body, extra_css=_CSS)
 
-    The page embeds this, and fetches one session's tree from
-    `/activity/nodes` when its row is expanded
-    (issue_01M388E7WD8C83T5430YS88EJG). On 2026-09-29 the full snapshot held
-    1,959 sessions and rendered as 14.7 MB, and `nodes` was 13.5 MB of it:
-    every tree was shipped to every viewer although a reader opens a few."""
-    return {**snap, "sessions": [{k: v for k, v in s.items() if k != "nodes"}
-                                 for s in snap.get("sessions", [])]}
+
+def _find_session_tree(session_id: str) -> library_client.SignalRecord | None:
+    """The newest `activity-session-tree` memory naming `session_id`, walking
+    every such memory newest-first and stopping at the first match
+    (issue_01M6DZKVJTMB9EDTQZYX284DDV) — there are ~1,700 of them, so this
+    never pages the whole kind once a match has come back. `None` when no
+    memory names this session at all."""
+    for sig in library_client.iter_signals(kind=[TREE_KIND], product=MEMORY_PRODUCT):
+        if sig.meta.get("session_id") == session_id:
+            return sig
+    return None
 
 
 def session_nodes(session_id: str, scope: frozenset[str] = frozenset(),
@@ -114,13 +162,28 @@ def session_nodes(session_id: str, scope: frozenset[str] = frozenset(),
     the session's product is outside `scope` (E19·4,
     issue_01M35K5JQ7Z7MHYZGWRSB5F85M) — a session that works only an
     out-of-scope project answers exactly like an unknown id, never a
-    distinguishable refusal."""
-    for s in _load_snapshot().get("sessions", []):
-        if s.get("session_id") == session_id:
-            if not _in_scope(s.get("product"), scope, whole_fleet):
-                return None
-            return s.get("nodes") or []
-    return None
+    distinguishable refusal.
+
+    The scope check runs against the summary FIRST, before any tree memory
+    is ever read — an out-of-scope or unknown session must never cause the
+    tree walk below to run at all. A session the summary marks
+    `has_worker_tree: false` answers `[]` with no further read either; only a
+    known, in-scope session with a tree goes on to walk the Library for it."""
+    session = next((s for s in _load_snapshot().get("sessions", [])
+                    if s.get("session_id") == session_id), None)
+    if session is None:
+        return None
+    if not _in_scope(session.get("product"), scope, whole_fleet):
+        return None
+    if not session.get("has_worker_tree"):
+        return []
+    sig = _find_session_tree(session_id)
+    if sig is None:
+        return []
+    blob = library_client.get_signal_blob(sig.id)
+    if not blob:
+        return []
+    return json.loads(blob)
 
 
 def build() -> None:
@@ -131,13 +194,17 @@ def build() -> None:
     engineering/roster)."""
     out = STATE_ROOT / "site"
     out.mkdir(parents=True, exist_ok=True)
-    fallback = _render({"generated_at": None, "session_count": 0, "sessions": []})
+    fallback = _render(dict(_EMPTY_SNAPSHOT))
     (out / "activity.html").write_text(fallback, encoding="utf-8")
     print("Wrote site/activity.html (empty static fallback)")
 
 
 def _render(snap: dict) -> str:
-    data_json = json.dumps(thin(snap), ensure_ascii=False).replace("</", "<\\/")
+    # `snap`'s own sessions already carry no `nodes` — the summary this is
+    # built from never had them (see the module docstring) — so there is
+    # nothing left to strip before embedding, unlike the pre-Library version
+    # of this page.
+    data_json = json.dumps(snap, ensure_ascii=False).replace("</", "<\\/")
     fresh = freshness(snap)
     page_head = (
         '<div class="page-head">'
@@ -335,8 +402,8 @@ function renderCards(rs){
 
 const HEAD = ["", "Started (MST)","Origin","Product","Session / task","Cost","Duration","Workers"];
 
-// The ten exit_status values agentctl can write (VALID_EXIT_STATUSES,
-// agent-platform lib/agent-platform/telemetry.py), classed by what they mean
+// The ten exit_status values agentctl can write (VALID_EXIT_STATUSES),
+// classed by what they mean
 // rather than by whether `agentctl wait` exited 0. Each class is a plain
 // object (not backed by Object.prototype) so a status named "toString" or
 // "constructor" can't resolve through the prototype chain and render as a

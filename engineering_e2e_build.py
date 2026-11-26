@@ -121,7 +121,7 @@ def _tile(sig: library_client.SignalRecord, now) -> str:
     body = (sig.body or "").strip()
     body_html = f'<p class="summary">{escape(body[:280])}</p>' if body else ""
     return f'''
-    <article class="tile {status}">
+    <article class="tile {status}" data-prod="{escape(sig.product, quote=True)}">
       <div class="tile-top">
         <span class="dot"></span>
         <span class="prod">{escape(sig.product)}</span>
@@ -140,7 +140,7 @@ def _history_row(sig: library_client.SignalRecord, now) -> str:
     suite = sig.stream or sig.kind
     when = sig.produced_at or sig.ingested_at
     return f'''
-    <div class="hrow {status}">
+    <div class="hrow {status}" data-prod="{escape(sig.product, quote=True)}">
       <span class="dot"></span>
       <div class="hmain">
         <div class="htitle"><b>{escape(sig.product)}</b> · {escape(suite)}</div>
@@ -181,23 +181,39 @@ def _stalled_banner(recent: list, now) -> str:
     return ds.stalled_banner_html("CI test results", freshness(recent, now))
 
 
-def _page(tiles_html: str, history_html: str, empty: bool, stalled_banner_html: str = "") -> str:
+def _chips(products: list[str]) -> str:
+    """The product filter (CQ·190): one chip per product with a tile, or nothing
+    when there is at most one to choose from. `products` comes from rows already
+    filtered to the viewer's scope, so a chip cannot name a project they cannot
+    see."""
+    if len(products) < 2:
+        return ""
+    chips = ['<button class="chip" data-prod="all" aria-pressed="true">All</button>']
+    chips += [f'<button class="chip" data-prod="{escape(p, quote=True)}" '
+              f'aria-pressed="false">{escape(p)}</button>' for p in products]
+    return f'<div class="chips" id="chips">{"".join(chips)}</div>'
+
+
+def _page(tiles_html: str, history_html: str, empty: bool, stalled_banner_html: str = "",
+          chips_html: str = "") -> str:
     tiles_block = tiles_html or (
         '<div class="allclear">No CI results captured yet. The mini\'s CI '
         'poller writes results to the Library every 15 minutes; they show '
         'here once captured.</div>')
     history_block = (
         '<div class="sec">Recent runs</div><div class="history">' + history_html + '</div>'
+        f'<div class="hempty" id="historyEmpty" hidden>No runs for this product among the '
+        f'{_HISTORY_LIMIT} most recent. Its tile above shows its latest.</div>'
     ) if history_html else ""
     body = f'''<div class="ops">
   <header class="ops-head">
     <div class="eyebrow-line"><span class="dot"></span>team.convivy.com / engineering / e2e</div>
     <h1>CI &amp; test results</h1>
     <p class="lede">The latest run per product and suite, live from the signal store. Green passed, red failed — the surface that replaced the Slack e2e post.</p>
-    <p class="scope-note">Only one product's runs show below: it is the only end-to-end suite on the fleet. Every other repo runs per-PR CI instead, reported by the merge gate and <code>gh pr checks</code>, not by this page.</p>
   </header>
   <div class="wrap">
     {stalled_banner_html}
+    {chips_html}
     <div class="sec">Latest per suite</div>
     <div class="tiles">{tiles_block}</div>
     {history_block}
@@ -208,7 +224,8 @@ def _page(tiles_html: str, history_html: str, empty: bool, stalled_banner_html: 
       customer-class. Signed in as <strong>__WHOAMI__</strong>.
     </div>
   </div>
-</div>'''
+</div>
+<script>{_JS}</script>'''
     return ds.page_shell(
         title="CI & Test Results",
         nav_html=ds.nav_component("/engineering/e2e", "full"),
@@ -291,7 +308,9 @@ def live_html(scope: frozenset[str] = frozenset(), whole_fleet: bool = True) -> 
     tiles_html = "".join(_tile(sig, now) for sig in tiles)
     history_html = "".join(_history_row(sig, now) for sig in recent[:_HISTORY_LIMIT])
     banner_html = _stalled_banner(recent, now)
-    return _page(tiles_html, history_html, empty=not recent, stalled_banner_html=banner_html)
+    chips_html = _chips(sorted({sig.product for sig in tiles}))
+    return _page(tiles_html, history_html, empty=not recent, stalled_banner_html=banner_html,
+                 chips_html=chips_html)
 
 
 def build_static() -> None:
@@ -320,8 +339,12 @@ _CSS = r"""
 .ops .eyebrow-line .dot{width:6px;height:6px;border-radius:50%;background:var(--accent);box-shadow:0 0 0 4px var(--accent-soft);}
 .ops h1{font-size:1.55rem;letter-spacing:-.02em;margin:6px 0 2px;text-wrap:balance;font-weight:640;}
 .ops .lede{color:var(--muted);font-size:.92rem;margin:0 0 4px;}
-.ops .scope-note{color:var(--faint);font-size:.8rem;margin:0 0 4px;}
-.ops .scope-note code{font-family:var(--mono);color:var(--muted);font-size:.76rem;}
+.ops .chips{display:flex;gap:7px;overflow-x:auto;padding:14px 0 0;scrollbar-width:none;}
+.ops .chips::-webkit-scrollbar{display:none;}
+.ops .chip{flex:0 0 auto;font-family:var(--mono);font-size:.74rem;padding:6px 11px;border-radius:999px;
+border:1px solid var(--hairline-strong);background:var(--surface);color:var(--muted);cursor:pointer;white-space:nowrap;}
+.ops .chip[aria-pressed="true"]{background:var(--ink);color:var(--paper);border-color:var(--ink);}
+.ops .hempty{color:var(--faint);font-size:.85rem;padding:8px 2px;}
 .ops .sec{font-family:var(--mono);font-size:.7rem;letter-spacing:.14em;text-transform:uppercase;color:var(--faint);
 margin:26px 2px 12px;display:flex;align-items:center;gap:10px;}
 .ops .sec::after{content:"";flex:1;height:1px;background:var(--hairline);}
@@ -359,6 +382,21 @@ border-radius:11px;padding:10px 13px;}
 .ops .footnote{margin-top:34px;padding-top:16px;border-top:1px solid var(--hairline);color:var(--faint);font-size:.8rem;}
 .ops .footnote code{font-family:var(--mono);color:var(--muted);font-size:.76rem;}
 @media (max-width:520px){.ops h1{font-size:1.35rem;}}
+"""
+
+_JS = r"""
+(function(){
+  var chips=document.getElementById('chips');
+  if(!chips)return;
+  chips.addEventListener('click',function(e){var chip=e.target.closest('.chip');if(!chip)return;
+    chips.querySelectorAll('.chip').forEach(function(c){c.setAttribute('aria-pressed','false');});
+    chip.setAttribute('aria-pressed','true');
+    var active=chip.dataset.prod,shown=0;
+    document.querySelectorAll('.tile,.hrow').forEach(function(row){
+      row.hidden=active!=='all'&&row.dataset.prod!==active;
+      if(!row.hidden&&row.classList.contains('hrow'))shown++;});
+    document.getElementById('historyEmpty').hidden=shown>0;});
+})();
 """
 
 

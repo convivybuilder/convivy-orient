@@ -23,25 +23,20 @@ Served full-tier only (cost/perf is sensitive) — see server.py's routes.
 from __future__ import annotations
 
 import json
+import re
 from datetime import date, timedelta
 from html import escape
-from pathlib import Path
 
 import alert_policy_store
 import crew_registry
 import design_system as ds
 import library_client
 import orient_time
+import scorecard_mirror
 from control_db import ISSUE_TYPE_EPIC
 from paths import STATE_ROOT
 
 OUT = STATE_ROOT / "site"
-SCORECARD_DIR = Path.home() / "Convivy" / "agent-runs" / "scorecard"
-
-SCORECARD = SCORECARD_DIR / "scorecard.jsonl"
-
-
-JUDGE = SCORECARD_DIR / "judge.jsonl"
 
 
 def _canon_product(repo):
@@ -64,32 +59,47 @@ def _canon_product(repo):
 # Cost panel feed (ARCH-136): the agent-cost-report producer writes these.
 # Unlike the scorecard (autonomous dev-crew runs only), this captures TOTAL
 # spend incl. interactive co sessions — the gap that hid the Fable burn.
-COST_DIR = Path.home() / "Convivy" / "agent-runs" / "cost-report"
-
-# Cost-per-outcome feed (View A, ARCH-191/239): the agent-activity-report producer
-# writes outcomes.json — one row per opened PR, cost summed across its dispatch chain.
-OUTCOMES_FILE = Path.home() / "Convivy" / "agent-runs" / "activity" / "outcomes.json"
+# Both of its reports come from the Library (CQ·181): `load_latest_snapshot`
+# and `_load_cost_history` below.
 
 
 def _load_outcomes() -> dict:
+    """The latest agent-activity-outcomes report, read from the Library's
+    Archives (CQ·181) instead of agent-runs/activity/outcomes.json. The
+    default below (no outcomes recorded yet) matches the old missing-file
+    answer; a Library that does not answer raises, like every other
+    `library_client` read (its module docstring) — this page's own static
+    fallback is what a raise here falls back to."""
+    sigs = library_client.list_signals(kind=["activity-outcomes"], product="platform", cap=1)
+    if not sigs:
+        return {"outcome_count": 0, "outcomes": [], "generated_at": None}
+    blob = library_client.get_signal_blob(sigs[0].id)
+    if not blob:
+        return {"outcome_count": 0, "outcomes": [], "generated_at": None}
     try:
-        return json.loads(OUTCOMES_FILE.read_text())
-    except (FileNotFoundError, json.JSONDecodeError):
+        return json.loads(blob)
+    except json.JSONDecodeError:
         return {"outcome_count": 0, "outcomes": [], "generated_at": None}
 
 
-def _load(path: Path) -> list[dict]:
-    if not path.exists():
-        return []
-    rows = []
-    for line in path.read_text().splitlines():
-        line = line.strip()
-        if line:
-            try:
-                rows.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
-    return rows
+_PR_URL_REPO = re.compile(r"^https://github\.com/[^/]+/([^/]+)/pull/\d+")
+
+
+def _outcomes_in_scope(snap: dict, repos: frozenset[str] | None) -> dict:
+    """`snap` holding only the rows whose pull request is in one of `repos`,
+    with `outcome_count` recomputed. `repos=None` keeps every row, for the
+    whole-fleet caller, the same convention as `normalize`.
+
+    The repo comes from `pr_url` because a row's `product` is a display name.
+    A row whose URL names no repo cannot be placed, so it stays out."""
+    if repos is None:
+        return snap
+    kept = []
+    for row in snap.get("outcomes") or []:
+        m = _PR_URL_REPO.match(row.get("pr_url") or "")
+        if m and m.group(1) in repos:
+            kept.append(row)
+    return {**snap, "outcome_count": len(kept), "outcomes": kept}
 
 
 def provider_of(model: str | None) -> str:
@@ -134,9 +144,22 @@ def normalize(repos: frozenset[str] | None = None) -> list[dict]:
     product, a crew's own set of raw-ledger aliases), so the filter matches the
     name the registry actually lists rather than the renamed one a fact's
     own `product` field shows. `repos=None` (the default) keeps every row,
-    for the whole-fleet caller."""
+    for the whole-fleet caller.
+
+    Reads the local scorecard/judge mirror (`scorecard_mirror`, CQ·181)
+    rather than the scorecard/judge ledgers directly — those are one memory
+    PER ROW in the Library, too many to fetch on a request. Raises
+    `scorecard_mirror.MirrorUnavailable` when that mirror has not completed
+    its first sync yet: a caller must render that as "unavailable", never as
+    an empty table that reads as zero spend
+    (`cost_performance_live_html`/`overview_build._safe_section`)."""
+    scorecard_rows = scorecard_mirror.scorecard_rows()
+    if scorecard_rows is None:
+        raise scorecard_mirror.MirrorUnavailable(
+            "the scorecard mirror has not completed its first sync")
+
     judge_by_run: dict = {}
-    for j in _load(JUDGE):
+    for j in scorecard_mirror.judge_rows() or []:
         if j.get("run_id"):
             judge_by_run[j["run_id"]] = j
 
@@ -164,7 +187,7 @@ def normalize(repos: frozenset[str] | None = None) -> list[dict]:
             "source": source,
         }
 
-    for r in _load(SCORECARD):
+    for r in scorecard_rows:
         if repos is not None and r.get("repo") not in repos:
             continue
         facts.append(fact(r, source="run"))
@@ -177,9 +200,10 @@ def cost_performance_freshness(facts: list[dict]) -> ds.Freshness:
     (issue_01M0TKX6DW2E1TXGN9QT6K61J5 comment 902).
 
     Deliberately `stalled=None`, always. Checked: `model-scorecard` (agent-
-    platform's `the model-scorecard job's plist`) regenerates SCORECARD daily at
-    07:30 MST, a real cadence — but the field this page ages against is each
-    fact's `date`, which is calendar-day-only at the source (verified against
+    platform's `the model-scorecard job's plist`) regenerates the scorecard
+    rows daily at 07:30 MST, a real cadence — but the field this page ages
+    against is each fact's `date`, which is calendar-day-only at the source
+    (verified against
     scorecard.jsonl directly: `"date": "2026-08-25"`, no clock time). That
     value can't distinguish "the harvest didn't run" from "no PR merged that
     day," which is a normal, frequent outcome here (unlike a harvest that
@@ -220,16 +244,46 @@ def overage_line_html(snap: dict, thresholds: dict | None = None) -> str:
 
 
 def load_latest_snapshot() -> dict:
-    """The current agent-cost-report snapshot (latest.json), or {} if missing or
-    corrupt. Reused by alerts_build.py's /alerts evaluator so it reads the same
-    file cost_panel_html() does rather than a second read path."""
-    latest_p = COST_DIR / "latest.json"
-    if not latest_p.exists():
+    """The current agent-cost-report snapshot, read from the Library's
+    Archives (CQ·181) instead of agent-runs/cost-report/latest.json. {} if
+    the Library has recorded none yet. Reused by alerts_build.py's /alerts
+    evaluator and by home_build._today_spend, so every reader of "today's
+    spend" reads the same record rather than a second read path. A Library
+    that does not answer raises, like every other `library_client` read
+    (its module docstring); every caller here already degrades that to its
+    own "unavailable" state."""
+    sigs = library_client.list_signals(kind=["cost-report"], product="platform", cap=1)
+    if not sigs:
+        return {}
+    blob = library_client.get_signal_blob(sigs[0].id)
+    if not blob:
         return {}
     try:
-        return json.loads(latest_p.read_text())
-    except (json.JSONDecodeError, OSError):
+        return json.loads(blob)
+    except json.JSONDecodeError:
         return {}
+
+
+def _load_cost_history() -> list[dict]:
+    """agent-cost-report's daily by-model history, one row per line, from
+    the newest `cost-history` memory, whose blob is the whole of the job's
+    history.jsonl (CQ·181, the Bosun's issue_01M71XY3HRJVRBD0Q512Y1R5CW).
+    [] when the Library has recorded none. Raises on a Library failure, as
+    `load_latest_snapshot` does. A line that does not parse is skipped, as
+    the file read it replaces did."""
+    sigs = library_client.list_signals(kind=["cost-history"], product="platform", cap=1)
+    if not sigs:
+        return []
+    hist = []
+    for line in (library_client.get_signal_blob(sigs[0].id) or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            hist.append(json.loads(line))
+        except json.JSONDecodeError:
+            pass
+    return hist
 
 
 # agent-cost-report (agent-platform) refreshes latest.json's generated_at
@@ -354,30 +408,16 @@ def cost_panel_html(thresholds: dict | None = None) -> str:
     the live value and threads it through.
     """
     t = thresholds or alert_policy_store.DEFAULTS["spending.overage_runs"]
-    latest_p = COST_DIR / "latest.json"
-    if not latest_p.exists():
+    snap = load_latest_snapshot()
+    if not snap:
         return ('<div class="costpanel"><div class="cph">Spend — all sessions</div>'
                 '<div class="muted" style="padding:8px 0">No cost snapshot yet — '
                 '<code>agent-cost-report</code> writes it every 4h.</div></div>')
-    try:
-        snap = json.loads(latest_p.read_text())
-    except (json.JSONDecodeError, OSError):
-        return '<div class="costpanel"><div class="cph">Spend — all sessions</div></div>'
 
-    # 90-day by-model history feeds the windowed panel; latest.json supplies the
-    # as-of cue + a one-day fallback. Both written together by agent-cost-report
-    # (ARCH-168); pre-168 rows carry no by_model and degrade to totals-only.
-    hist = []
-    hp = COST_DIR / "history.jsonl"
-    if hp.exists():
-        for line in hp.read_text().splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                hist.append(json.loads(line))
-            except json.JSONDecodeError:
-                pass
+    # 90-day by-model history feeds the windowed panel; the snapshot supplies
+    # the as-of cue + a one-day fallback. Pre-168 rows carry no by_model and
+    # degrade to totals-only.
+    hist = _load_cost_history()
     hist.sort(key=lambda r: r.get("date", ""))
     hist = hist[-90:]
     if not any(r.get("by_model") for r in hist):
@@ -1608,7 +1648,7 @@ _OUTCOMES_SCRIPT = r"""<script>
 </script>"""
 
 
-def cost_performance_render(facts: list[dict]) -> str:
+def cost_performance_render(facts: list[dict], repos: frozenset[str] | None = None) -> str:
     # `</` → `<\/` so a `</script` in any embedded string can't close the <script>
     # block early (matches cost_panel_html's hist_json escaping; defense-in-depth —
     # the ledger fields are platform-written, but keep both embed paths consistent).
@@ -1616,7 +1656,8 @@ def cost_performance_render(facts: list[dict]) -> str:
     fresh = cost_performance_freshness(facts)
     n_products = len({f["product"] for f in facts})
     n_models = len({f["model"] for f in facts if f["model"] != "—"})
-    outcomes_json = json.dumps(_load_outcomes(), separators=(",", ":")).replace("</", "<\\/")
+    outcomes_json = json.dumps(_outcomes_in_scope(_load_outcomes(), repos),
+                               separators=(",", ":")).replace("</", "<\\/")
     body = (
         _SCORECARD_BODY + _SCORECARD_SCRIPT.replace("__DATA__", data_json)
         + _OUTCOMES_BODY + _OUTCOMES_SCRIPT.replace("__ODATA__", outcomes_json)
@@ -1641,16 +1682,41 @@ def cost_performance_render(facts: list[dict]) -> str:
     )
 
 
+def _cost_performance_unavailable_html() -> str:
+    """/cost-performance's own "unavailable" render (CQ·181), matching
+    `merge_queue_build._unavailable_html`'s shape: before the scorecard
+    mirror's first sync completes, the page must not show an empty table,
+    which a reader cannot tell apart from a dashboard that genuinely has
+    zero records."""
+    body = ds.error_state(
+        "Cost-performance is unavailable — the scorecard mirror has not "
+        "completed its first sync yet. Reload in a moment.")
+    return ds.page_shell(
+        title="cost-performance",
+        nav_html=ds.nav_component("/cost-performance", "full"),
+        body=body, extra_css=_COSTPERF_CSS)
+
+
 def cost_performance_live_html(scope: frozenset[str], whole_fleet: bool) -> str:
     """Render the Cost-Performance dashboard from current data at request time
     (ARCH-182), restricted to `scope` (E19·4, issue_01M35K5JQ7Z7MHYZGWRSB5F85M):
     a fact whose raw repo is outside the viewer's scope is dropped before
-    `normalize()` ever returns it. Cheap: reads the scorecard ledgers, no
-    heavy producer — so the page reflects the latest scorecard the moment it
-    lands, instead of being frozen at the once-daily static build. The
-    scheduled build() still writes the static file as a fallback."""
+    `normalize()` ever returns it, and `cost_performance_render` applies the
+    same repos to the cost-per-outcome rows. Cheap: reads the local scorecard
+    mirror (CQ·181), no heavy producer — so the page reflects the mirror's
+    latest sync the moment it lands, instead of being frozen at the
+    once-daily static build. The scheduled build() still writes the static
+    file as a fallback.
+
+    Renders the distinct "unavailable" page, not an empty table, while the
+    mirror has never completed a sync (`normalize`'s own
+    `MirrorUnavailable`)."""
     repos = None if whole_fleet else crew_registry.repos_in_scope(scope)
-    return cost_performance_render(normalize(repos))
+    try:
+        facts = normalize(repos)
+    except scorecard_mirror.MirrorUnavailable:
+        return _cost_performance_unavailable_html()
+    return cost_performance_render(facts, repos)
 
 
 def build() -> None:

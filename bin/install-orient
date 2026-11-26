@@ -55,6 +55,12 @@
 # (no --repo override) $REPO IS that checkout, so the check exercises the
 # same roots the installed plists declare.
 #
+# The LaunchAgent that used to fast-forward that checkout and run this
+# script from it (com.convivy.orient-deploy-watch) retired 2026-11-18
+# (CQ·203): it ran under the `agents` account and broke the account-move
+# plan's commitments 1 and 2 (shipwright/specs/orient-account-reads-and-runs).
+# Root's own deploy step (Shipwright CQ·113) runs this script in its place.
+#
 # WHO SETS ORIENT_CONFIG_ROOT AND ORIENT_STATE_ROOT, AND WHY THAT IS THE RIGHT
 # HOLDER (carried forward from the #233 security review): before this script
 # existed, nothing set either variable, so whoever COULD set it for a launchd
@@ -67,13 +73,6 @@
 # path or the install stops. Editing the rest of the path requires the same
 # repo-write access as editing tiers.json directly, so the trust boundary
 # carried forward unchanged.
-#
-# Does NOT touch com.convivy.orient-deploy-watch.plist's target: its own
-# comment in the repo says why (ADR-0059 leaves the deploy-watch mechanism's
-# future to the Bosun crew, and this PR's body says the same). It is still
-# one of the five copied out below, unchanged, because rule 8 (the plist
-# itself must not live inside a checkout) applies to it exactly like the
-# other four even though rules 1 and 4 do not yet.
 #
 # Idempotent and re-run-safe: each run stages a full new deploy area and
 # swaps it in atomically (old directory renamed aside, new one moved into
@@ -103,7 +102,9 @@ usage: install-orient [--ref=<git-ref>] [--repo=<path>]
   --allow-non-main    Required to install anything other than main (rule 6:
                        the deploy area is installed from main).
   --force             Overwrite a live plist that differs from its template.
-  --status            Print what commit is currently deployed and exit.
+  --status            Print what commit is currently deployed, name and diff
+                       any live plist that differs from its deployed template,
+                       and exit.
   --python=<path>     Interpreter to build the staged venv with, instead of
                        the hardcoded macOS/Homebrew python3.11 search below.
                        Selects only which interpreter BUILDS the venv — the
@@ -147,24 +148,34 @@ esac
 
 DEPLOY_DIR="$HOME/.local/deploy/convivy-orient"
 LAUNCH_AGENTS="$HOME/Library/LaunchAgents"
-# All five jobs (ADR-0059's Orient measurement, epic issue_01M19RSV6PNDR562PHXTDD80E5).
+# All remaining jobs (ADR-0059's Orient measurement, epic issue_01M19RSV6PNDR562PHXTDD80E5).
 # com.convivy.orient-github-capture.plist left this list when the Keel took
-# over GitHub capture (CQ·111); leaving the list stops a reinstall, and the
-# live job on a machine that already has it is booted out separately.
-# com.convivy.orient-deploy-watch.plist is included — rule 8 binds its plist's
-# location like the other four — but its CONTENT is untouched by this repo:
-# its ProgramArguments still point at the development checkout, deliberately
-# (see this script's header and this PR's body).
-PLIST_NAMES="com.convivy.orient.plist com.convivy.orient-dashboard.plist com.convivy.code-health.plist com.convivy.kb-observability.plist com.convivy.orient-deploy-watch.plist"
+# over GitHub capture (CQ·111); com.convivy.kb-observability.plist left it
+# when /kb moved onto the Library's own kb-eval-report/kb-telemetry-post jobs
+# (CQ·184); com.convivy.orient-deploy-watch.plist left it when the watcher
+# it named retired (CQ·203, see this script's header). Leaving the list stops
+# a reinstall, and the live job on a machine that already has it is booted
+# out separately.
+PLIST_NAMES="com.convivy.orient.plist com.convivy.orient-dashboard.plist com.convivy.code-health.plist"
 
 say() { printf '\033[1;34m▸\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m!\033[0m %s\n' "$*" >&2; }
 
 # --- --status: answer "what commit is this service serving", per ADR-0059's
-# closing requirement, and exit. No install side effects. -------------------
+# closing requirement, and exit. No install side effects. The drift report
+# names which live plist differs from its deployed template and how, for the
+# case where an earlier install declined to overwrite it (rule 8) and nobody
+# noticed. It compares against the deploy area's own templates, which are
+# the ones that earlier install used. ----------------------------------------
 if [ "$STATUS_ONLY" -eq 1 ]; then
   if [ -f "$DEPLOY_DIR/DEPLOYED_COMMIT" ]; then
     cat "$DEPLOY_DIR/DEPLOYED_COMMIT"
+    for PLIST_NAME in $PLIST_NAMES; do
+      if ! PLIST_DIFF="$(sed "s|__HOME__|$HOME|g" "$DEPLOY_DIR/launchd/$PLIST_NAME" | diff -u "$LAUNCH_AGENTS/$PLIST_NAME" -)"; then
+        echo "live plist differs from its deployed template: $PLIST_NAME"
+        printf '%s\n' "$PLIST_DIFF"
+      fi
+    done
     exit 0
   fi
   echo "install-orient: nothing deployed yet at $DEPLOY_DIR" >&2
@@ -302,9 +313,7 @@ say "Deployed: $DEPLOY_DIR (commit $SHA)"
 
 # --- plists: copied from the same ref, never the working tree, and never
 # clobbering a live plist that has drifted from the template (ARCH-342 idiom,
-# same as install-library and agent-platform's install.sh phase 4). All five
-# are handled the same way, including orient-deploy-watch whose CONTENT this
-# repo leaves unchanged. ------------------------------------------------------
+# same as install-library and agent-platform's install.sh phase 4). ----------
 mkdir -p "$LAUNCH_AGENTS"
 for PLIST_NAME in $PLIST_NAMES; do
   PLIST_STAGE="$LAUNCH_AGENTS/$PLIST_NAME.new"

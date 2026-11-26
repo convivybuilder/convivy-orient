@@ -44,15 +44,16 @@ LOOPBACK = "loopback"
 TAILNET = "tailnet"
 
 # {(host, port): LOOPBACK | TAILNET} for every socket `server._serve` bound at
-# startup. The listener a request arrived on is decided from this record, never
+# startup; a Unix socket is keyed (path, None), the ASGI "server" uvicorn reports
+# for it. The listener a request arrived on is decided from this record, never
 # from tailnet.json as it reads now: editing or disabling tailnet.json without a
 # restart leaves the tailnet socket open, and a socket reclassified as loopback
 # would trust the Cloudflare email header from a tailnet peer (security review,
 # PR #381).
-_bound: dict[tuple[str, int], str] = {}
+_bound: dict[tuple[str, int | None], str] = {}
 
 
-def record_listener(addr: tuple[str, int], kind: str) -> None:
+def record_listener(addr: tuple[str, int | None], kind: str) -> None:
     """Note a socket `server._serve` has bound, and which listener it is."""
     _bound[(addr[0], addr[1])] = kind
 

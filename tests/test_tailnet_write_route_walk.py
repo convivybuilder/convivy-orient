@@ -317,6 +317,39 @@ def client(tmp_path, monkeypatch):
         yield c
 
 
+SOCKET_PATH = "/run/orient/orient.sock"
+
+
+def _as_socket(app):
+    """The ASGI scope uvicorn gives a request on a Unix socket: `server` is
+    (path, None) and `client` is None. The in-process client cannot produce
+    either, and a route that read `request.client` unguarded would raise here."""
+    async def wrapped(scope, receive, send):
+        if scope["type"] == "http":
+            scope = {**scope, "server": (SOCKET_PATH, None), "client": None}
+        await app(scope, receive, send)
+    return wrapped
+
+
+@pytest.mark.parametrize("method,path", sorted(ROUTE_EXPECTATIONS))
+def test_contractor_on_the_socket_gets_the_same_refusal_on_every_write_route(
+        client, monkeypatch, method, path):
+    """The named socket is the Cloudflare listener: a person the Access header
+    names as a contractor gets the exact refusal their role earns on every write
+    route. A socket the gate failed to recognise would answer the unidentified
+    refusal, which is a different status or message."""
+    monkeypatch.setattr(srv.tailnet_identity, "_bound", {
+        (SOCKET_PATH, None): srv.tailnet_identity.LOOPBACK,
+    })
+    expected_status, expected_error = ROUTE_EXPECTATIONS[(method, path)]
+    url = _fill_path(path, _PATH_PARAMS.get(path, {}))
+    headers = {srv.EMAIL_HEADER: CONTRACTOR_LOGIN, "Origin": "http://testserver"}
+    with TestClient(_as_socket(srv.app), follow_redirects=False) as c:
+        r = c.request(method, url, json=_BODIES.get(path, {}), headers=headers)
+    assert r.status_code == expected_status, (method, path, r.status_code, r.text)
+    assert r.json().get("error") == expected_error, (method, path, r.text)
+
+
 @pytest.mark.parametrize("method,path", sorted(ROUTE_EXPECTATIONS))
 def test_tailnet_contractor_is_refused_on_every_write_route(client, method, path):
     """The whois login is a bare contractor; the Cloudflare email header

@@ -30,12 +30,12 @@ TWO PROPERTIES THIS MODULE EXISTS TO HOLD
 =========================================
 
 **1. It must never slow Home down.** Home is the most-requested page on the
-site. The merge queue fans out one `gh` subprocess per repo at 20s timeout each,
-so reading it live would put a multi-second network call on the landing page —
-the exact regression class behind the unresolved team.convivy.com slowness. So
-the merge tile reads `merge_queue_build.cached_open_prs()`, which returns the
-TTL cache if warm and None if cold, and NEVER fetches. A cold tile shows no
-number and links through; the page it links to does the fetch.
+site. The merge queue reads the Library's GitHub capture (CQ·180) live, which
+would put a network call on the landing page — the exact regression class
+behind the unresolved team.convivy.com slowness. So the merge tile reads
+`merge_queue_build.cached_open_prs()`, which returns the TTL cache if warm and
+None if cold, and NEVER fetches. A cold tile shows no number and links
+through; the page it links to does the fetch.
 
 **2. One broken source must not take Home down.** A strip that can 500 the
 landing page is strictly worse than no strip. Every tile is gathered inside its
@@ -60,6 +60,7 @@ from __future__ import annotations
 from html import escape
 
 import alerts_build
+import crew_registry
 import merge_queue_build
 from models import utcnow
 
@@ -106,8 +107,12 @@ def _active_alerts(now, scope: frozenset[str] = frozenset(),
     return len(alerts), (f"{n_bad} critical" if n_bad else "warning")
 
 
-def _cleared_prs() -> tuple[int | None, str]:
+def _cleared_prs(scope: frozenset[str] = frozenset(),
+                 whole_fleet: bool = False) -> tuple[int | None, str]:
     """Merge-queue PRs that have cleared, from the WARM CACHE ONLY.
+
+    The cache holds the whole fleet, so a viewer who is not whole-fleet counts
+    only their own repos, the filter `merge_queue_build.live_html` applies.
 
     Returns (None, "") when the cache is cold — see the module docstring. None is
     rendered as "—" and is meaningfully different from 0: it means "not known
@@ -116,6 +121,9 @@ def _cleared_prs() -> tuple[int | None, str]:
     rows = merge_queue_build.cached_open_prs()
     if rows is None:
         return None, "tap to load"
+    if not whole_fleet:
+        repos = crew_registry.repos_in_scope(scope)
+        rows = [r for r in rows if r.get("repo") in repos]
     cleared = sum(1 for r in rows if r.get("cleared"))
     return cleared, ("CI green, no conflicts" if cleared else "")
 
@@ -141,7 +149,7 @@ def gather(now=None, viewer: str | None = None, *, scope: frozenset[str] = froze
             return {"label": label, "href": href, "count": None, "sub": "unavailable"}
 
     try:
-        count, sub = _cleared_prs()
+        count, sub = _cleared_prs(scope, whole_fleet)
     except Exception:
         count, sub = None, "unavailable"
     tiles.append({"label": "Ready to merge", "href": "/engineering/merge-queue",

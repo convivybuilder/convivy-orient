@@ -3,10 +3,11 @@
 #
 # Rebuilds both tier bundles from the current KB index on each (re)start — so a
 # `launchctl kickstart -k gui/$(id -u)/com.convivy.orient` refreshes content —
-# then runs the identity-aware server on loopback:8099. The server picks the
-# full vs contractor bundle from the Cloudflare Access email header. Loopback
-# bind + Access-in-front (Cloudflare Tunnel → team.convivy.com) is the security
-# model; the raw port is never exposed.
+# then runs the identity-aware server on loopback:8099, or on the Unix socket
+# named in ORIENT_LISTEN_SOCKET. The server picks the full vs contractor bundle
+# from the Cloudflare Access email header. That local listener + Access-in-front
+# (Cloudflare Tunnel → team.convivy.com) is the security model; the raw listener
+# is never exposed.
 set -eu
 # Self-locating (ADR-0059/bin/install-orient): this script runs unmodified from
 # either a development checkout or the deploy area at ~/.local/deploy/convivy-orient,
@@ -25,8 +26,8 @@ DIR="$(cd "$(dirname "$0")" && pwd)"
 # DEPLOYED_COMMIT (written by bin/install-orient) and .venv (built next to
 # it) — so defaulting unconditionally to $DIR/.venv/bin/python crashes the
 # still-live checkout on its next automatic restart, before anyone runs the
-# installer (PR #236 round 2 finding: com.convivy.orient-deploy-watch
-# kickstarts this job every 300s). Fall back to the checkout's own external
+# installer (PR #236 round 2 finding: the deploy watcher, retired 2026-11-18
+# (CQ·203), kickstarted this job every 300s). Fall back to the checkout's own external
 # venv when neither marker is present. CHECKOUT_PY is overridable via
 # ORIENT_CHECKOUT_PY for tests; PY overrides the final resolved value for
 # either branch, for manual testing against a different interpreter — every
@@ -122,10 +123,7 @@ done
 # dashboard_build, velocity_build, code_health_build and kb_build, the four
 # other jobs this same venv serves — because server.py imports them; the
 # capture jobs are separate entry points server.py never imports, so they're
-# named explicitly. com.convivy.orient-deploy-watch is not in this list: its
-# plist still points at the development checkout (ADR-0059's deploy-watch
-# question is unsettled — see this PR's body), so it never runs against this
-# venv at all.
+# named explicitly.
 #
 # This heredoc is quoted (<<'PREFLIGHT'), so the outer shell passes its body
 # through verbatim — a comment inside it can contain any character, including
@@ -228,17 +226,16 @@ fi
 
 # Record which commit this start IS ABOUT TO serve, before any of the work
 # below has happened (issue_01M0Y94CXQ8S1QPMWS319YS0JN). Until this marker
-# existed, deploy_watch.py had no evidence a restart was progressing until
-# the *served* marker near the bottom of this file landed — and that marker
-# is written after nine builders and an alembic migration. On 2026-08-25,
-# PR #208's own merge took 236s from kickstart to that marker; deploy_watch's
-# ceiling back then was 150s, so a server that had been quietly building the
-# whole time read as wedged. This "started" marker gives the watcher a
-# checkpoint within seconds of a healthy kickstart — before the chain below
-# has any chance to finish — so it can tell "launched and building" from
-# "never came up" without waiting for the whole chain either way. See
-# deploy_watch.py's RESTART_TIMEOUT_S / RESTART_CONVERGING_GRACE_S for how
-# the two markers are used together.
+# existed, the deploy watcher (retired 2026-11-18, CQ·203) had no evidence a
+# restart was progressing until the *served* marker near the bottom of this
+# file landed — and that marker is written after nine builders and an
+# alembic migration. On 2026-08-25, PR #208's own merge took 236s from
+# kickstart to that marker; the watcher's ceiling back then was 150s, so a
+# server that had been quietly building the whole time read as wedged. This
+# "started" marker gave the watcher a checkpoint within seconds of a healthy
+# kickstart — before the chain below has any chance to finish — so it could
+# tell "launched and building" from "never came up" without waiting for the
+# whole chain either way.
 #
 # ~/.orient-control holds credential-shaped state (push subscriptions,
 # capture cursors, the control DB) and must not be group/other-readable
@@ -300,7 +297,8 @@ ORIENT_INIT_DB_DIR="$DIR" "$PY" -c "import os, sys; sys.path.insert(0, os.enviro
 # Engineering velocity (full-tier /velocity). Non-fatal, same as the dashboard.
 "$PY" "$DIR/velocity_build.py" || echo "velocity_build failed (non-fatal); serving without a fresh velocity page" >&2
 # Session-activity log static fallback (/activity, ARCH-191/239). Live render is
-# primary (reads activity/sessions.json); this seeds the fallback. Non-fatal.
+# primary (reads the Library's newest activity-sessions-summary memory); this
+# seeds the fallback. Non-fatal.
 "$PY" "$DIR/activity_build.py" || echo "activity_build failed (non-fatal); serving without a fresh activity page" >&2
 # Engineering KB browse + ARCH log static fallbacks (/engineering*, ARCH-194). Live
 # render is primary; these are served only if a live render throws. Non-fatal.
@@ -358,9 +356,11 @@ ORIENT_INIT_DB_DIR="$DIR" "$PY" -c "import os, sys; sys.path.insert(0, os.enviro
 # seeds the empty-state fallback served only if a live render throws.
 "$PY" "$DIR/tech_debt_build.py" || echo "tech_debt_build failed (non-fatal); serving without a fresh tech-debt fallback" >&2
 # Record the commit this start IS NOW serving (issue_01M0EERRFC8NJ8QS5Q6EEE87JY):
-# deploy_watch.py compares this against the checkout's HEAD to tell whether the
-# running process ever picked up a pull, independent of whether IT triggered the
-# restart — a human kickstart (like this one) updates the same marker.
+# deploy_stall.py (CQ·196) reads this to tell whether the running process
+# matches root's deploy step's own `main_tip` — a human kickstart (like this
+# one) updates the same marker. The deploy watcher (retired 2026-11-18,
+# CQ·203) used to compare it against the checkout's HEAD for the same
+# reason, independent of whether IT triggered the restart.
 # $SERVING_SHA was already resolved once, above, alongside the "started"
 # marker (DEPLOYED_COMMIT or .installed-by-install-backend in a deploy area,
 # since neither installer leaves a .git there; `git rev-parse HEAD` in a

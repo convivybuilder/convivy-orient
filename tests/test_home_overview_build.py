@@ -18,7 +18,6 @@ through `library_client.list_reference_documents` now, not
 """
 import datetime as dt
 import json
-import pathlib
 
 import crew_registry
 import home_build
@@ -125,7 +124,7 @@ def test_velocity_stat_a_passed_entry_with_no_resolved_at_is_not_in_the_7d_windo
 # ---------------------------------------------------------------------------
 
 
-def test_overview_cost_performance_differs_from_ci_health(tmp_path, monkeypatch):
+def test_overview_cost_performance_differs_from_ci_health(monkeypatch):
     """The Cost-Performance card must show a cost/efficiency signal, not CI health.
 
     We set up a scorecard with one merged PR and a known cost so we can assert
@@ -134,24 +133,22 @@ def test_overview_cost_performance_differs_from_ci_health(tmp_path, monkeypatch)
     """
     import dashboard_build as db
 
-    sc = tmp_path / "scorecard.jsonl"
-    sc.write_text(json.dumps({
+    monkeypatch.setattr(db.scorecard_mirror, "scorecard_rows", lambda: [{
         "run_id": "r1", "date": "2026-06-21", "agent": "coder",
         "model": "claude-sonnet-4-6", "billing_source": "subscription",
         "repo": "alpha", "cost_usd": 0.50, "pr_state": "MERGED", "merged": True,
         "survived": True, "ci_first_pass": True, "pr_number": 42,
-    }) + "\n")
-    monkeypatch.setattr(db, "SCORECARD", sc)
-    monkeypatch.setattr(db, "JUDGE", tmp_path / "absent2.jsonl")
+    }])
+    monkeypatch.setattr(db.scorecard_mirror, "judge_rows", lambda: [])
 
     cp = overview_build._cost_per_merged_pr(db.normalize())
     # One merged PR at $0.50 → $/merged should be "$0.50"
     assert cp["value"] == "$0.50", f"Expected '$0.50', got {cp['value']!r}"
     assert "merged PR" in cp["delta"]
 
-    # The CI pass rate from home_build reads health.json (through
-    # code_health_build.load_snapshot, since E19·4's scoping of /health —
-    # issue_01M35K5JQ7Z7MHYZGWRSB5F85M), not the scorecard. We just need to
+    # The CI pass rate from home_build reads the newest code-health memory
+    # (through code_health_build.load_snapshot, since E19·4's scoping of
+    # /health — issue_01M35K5JQ7Z7MHYZGWRSB5F85M), not the scorecard. We just need to
     # confirm the two values differ — stub the snapshot load so
     # home_build._ci_health(whole_fleet=True) returns a known percentage,
     # and compare.
@@ -166,11 +163,11 @@ def test_overview_cost_performance_differs_from_ci_health(tmp_path, monkeypatch)
     )
 
 
-def test_overview_cost_performance_graceful_on_empty_scorecard(tmp_path, monkeypatch):
+def test_overview_cost_performance_graceful_on_empty_scorecard(monkeypatch):
     import dashboard_build as db
 
-    monkeypatch.setattr(db, "SCORECARD", tmp_path / "absent.jsonl")
-    monkeypatch.setattr(db, "JUDGE", tmp_path / "absent3.jsonl")
+    monkeypatch.setattr(db.scorecard_mirror, "scorecard_rows", lambda: [])
+    monkeypatch.setattr(db.scorecard_mirror, "judge_rows", lambda: [])
 
     cp = overview_build._cost_per_merged_pr(db.normalize())
     assert cp["value"] == "—"
@@ -466,15 +463,17 @@ def test_home_promotes_the_issue_queue_not_the_roster():
     the same one the rail used to land on. Home is the highest-traffic page, so
     it was the second place teaching Roster-first (2026-07-19 IA review).
 
-    Home reaches the work queue through the Chart House quick-card, which names
-    the issue queue in its own copy. The "waiting on you" strip no longer links
-    `/engineering/corrections`: its Corrections tile was removed with the
-    `awaiting-decision` state (issue_01M2F3QFTVZEFVTF0QJ5C7W7NC), because crews
-    work corrections without the operator, so an open correction is not
-    something waiting on the operator."""
+    Home named the roster in the Chart House quick-card's own copy until
+    2026-11-15 (design-critic problem 1, the operator approved), when that card
+    retargeted to Projects — the roster's new home, via Crews — and Chart
+    House itself no longer carries it. The "waiting on you" strip no longer
+    links `/engineering/corrections`: its Corrections tile was removed with
+    the `awaiting-decision` state (issue_01M2F3QFTVZEFVTF0QJ5C7W7NC), because
+    crews work corrections without the operator, so an open correction is
+    not something waiting on the operator."""
     html = home_build._full_body()
-    assert 'href="/chart-house"' in html
-    assert "<h3>Chart House</h3>" in html
+    assert 'href="/projects"' in html
+    assert "<h3>Projects</h3>" in html
     assert 'href="/engineering/roster"' not in html
 
 
@@ -525,17 +524,13 @@ def test_velocity_section_shows_the_same_number_as_the_front_page(monkeypatch):
     assert "1 of 2 passed" in card_html
 
 
-def test_activity_stalled_when_producer_generated_at_is_old(tmp_path, monkeypatch):
+def test_activity_stalled_when_producer_generated_at_is_old(monkeypatch):
     """A snapshot older than the 15-minute producer's own cadence renders the
     stalled banner ABOVE the stat, never instead of it."""
     import activity_build
 
-    p = tmp_path / "sessions.json"
-    p.write_text(json.dumps({
-        "generated_at": "2020-01-01T00:00:00+00:00",
-        "session_count": 3, "sessions": [],
-    }))
-    monkeypatch.setattr(activity_build, "ACTIVITY_FILE", p)
+    snap = {"generated_at": "2020-01-01T00:00:00+00:00", "session_count": 3, "sessions": []}
+    monkeypatch.setattr(activity_build, "_load_snapshot", lambda: snap)
     html = overview_build._activity_section()
     assert 'class="stalled-banner"' in html
     assert "3 sessions" in html
@@ -717,8 +712,9 @@ def test_one_failing_loader_does_not_take_down_the_page(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_spending_card_and_page_agree_when_stalled(monkeypatch):
+def test_spending_card_and_page_agree_when_stalled(tmp_path, monkeypatch):
     import dashboard_build
+    monkeypatch.setattr(dashboard_build, "_load_cost_history", lambda: [])
     monkeypatch.setattr(dashboard_build, "load_latest_snapshot",
                         lambda: {"generated_at": "2020-01-01T00:00:00Z"})
     monkeypatch.setattr(home_build, "_today_spend",
@@ -731,8 +727,8 @@ def test_spending_card_and_page_agree_when_stalled(monkeypatch):
 
 def test_code_health_card_and_page_agree_when_stalled(monkeypatch):
     import code_health_build
-    monkeypatch.setattr(code_health_build, "load_snapshot",
-                        lambda: ("2020-01-01T00:00:00Z", [{"repo": "x", "test_count": 1}]))
+    monkeypatch.setattr(code_health_build, "_latest_record",
+                        lambda: ("2020-01-01T00:00:00Z", [{"repo": "x", "test_count": 1}], []))
     monkeypatch.setattr(home_build, "_ci_health",
                         lambda scope, whole_fleet: {"value": "97.8%", "delta": "avg CI pass rate"})
     # whole_fleet=True on the card: the card's own default already is, but
@@ -912,12 +908,12 @@ def test_kb_card_only_empty_states_when_no_eval_has_ever_run(monkeypatch):
     recurring defect."""
     import kb_build
 
-    # Patch the PATH, not `load_eval` — `load_eval` returns None rather than
-    # {} for an absent file, and a stub returning {} never exercises that.
-    # An earlier version of this test stubbed it to `dict` and passed against
-    # code that crashed on the real path.
-    monkeypatch.setattr(kb_build, "KB_EVAL_JSON",
-                        pathlib.Path("/nonexistent/kb-eval.json"))
+    # Patch the LIBRARY, not `load_eval` — `load_eval` returns None rather
+    # than {} when the Library has recorded no `kb-eval` memory yet, and a
+    # stub returning {} never exercises that. An earlier version of this
+    # test stubbed it to `dict` and passed against code that crashed on the
+    # real path.
+    library_fake.patch(monkeypatch)
     assert kb_build.load_eval() is None, "the stub must reproduce the real None"
     assert 'class="empty-state"' in overview_build._kb_section()
 
@@ -930,49 +926,48 @@ def test_kb_card_only_empty_states_when_no_eval_has_ever_run(monkeypatch):
 # --- the spend figure names its day, and the spend pages reload (the operator, 2026-09-28)
 
 
-def _cost_report(tmp_path, monkeypatch, snap):
-    """Point dashboard_build at a cost-report directory holding `snap` as
-    latest.json, so `_today_spend` runs its real read."""
+def _cost_report(monkeypatch, snap):
+    """Point `load_latest_snapshot` at `snap` directly — the Library read
+    (CQ·181) `_today_spend` now runs against, in place of the old
+    COST_DIR/latest.json file this helper used to write."""
     import dashboard_build
-    (tmp_path / "latest.json").write_text(json.dumps(snap))
-    monkeypatch.setattr(dashboard_build, "COST_DIR", tmp_path)
+    monkeypatch.setattr(dashboard_build, "load_latest_snapshot", lambda: snap)
 
 
-def test_the_spend_figure_names_the_snapshots_day_and_time(tmp_path, monkeypatch):
+def test_the_spend_figure_names_the_snapshots_day_and_time(monkeypatch):
     """A bare "today" read the same on a tab left open since the night
     before, which showed Sunday's $750 beside Monday's $158 on another
     device. The day and clock named are the snapshot's own, so a day-close
     snapshot read after midnight names the day it covers."""
-    _cost_report(tmp_path, monkeypatch,
+    _cost_report(monkeypatch,
                  {"total": 158.71, "generated_at": "2026-09-28T14:35:06.1"})
     assert home_build._today_spend() == {"value": "$158.71",
                                          "delta": "Mon Sep 28 · as of 2:35 PM"}
 
 
-def test_the_spend_figure_is_the_all_providers_total_spending_shows(tmp_path, monkeypatch):
+def test_the_spend_figure_is_the_all_providers_total_spending_shows(monkeypatch):
     """The operator, 2026-10-25: Home shows total cost across every session
     and every provider, the figure /spending's "Spend — all sessions" panel
     headlines. agent-cost-report's `total` is Anthropic plus gateway plus
     apps, so Home reads `total` rather than adding the parts itself."""
-    _cost_report(tmp_path, monkeypatch, {
+    _cost_report(monkeypatch, {
         "total": 1434.0, "anthropic_total": 1397.12, "gateway_total": 36.88,
         "apps_total": 0, "generated_at": "2026-10-19T20:35:04"})
     assert home_build._today_spend()["value"] == "$1,434.00"
 
 
-def test_the_spend_figure_degrades_to_unavailable_without_a_snapshot(tmp_path, monkeypatch):
+def test_the_spend_figure_degrades_to_unavailable_without_a_snapshot(monkeypatch):
     """Matches every other loader in this module (its own docstring): one
     broken source degrades, it never 500s the whole Home page."""
-    import dashboard_build
-    monkeypatch.setattr(dashboard_build, "COST_DIR", tmp_path)
+    _cost_report(monkeypatch, {})
     assert home_build._today_spend() == {"value": "—", "delta": "unavailable"}
 
 
-def test_the_spend_figure_is_none_for_a_scoped_viewer(tmp_path, monkeypatch):
+def test_the_spend_figure_is_none_for_a_scoped_viewer(monkeypatch):
     """Rule 1 (E19·3, issue_01M35K5EAZD85FBYXEBQVRKVZV): no fleet total to a
     scoped viewer. A real snapshot is present, so a regression that moved the
     gate past the read would return a figure here."""
-    _cost_report(tmp_path, monkeypatch,
+    _cost_report(monkeypatch,
                  {"total": 158.71, "generated_at": "2026-09-28T14:35:06"})
     assert home_build._today_spend(whole_fleet=True)["value"] == "$158.71"
     assert home_build._today_spend(whole_fleet=False) is None
@@ -1131,14 +1126,12 @@ def test_cost_performance_section_counts_only_in_scope_repos(tmp_path, monkeypat
     card reads $5.00 over 2 PRs, the bosun viewer's $0.50 over 1."""
     import dashboard_build as db
     scope = _two_repo_registry(tmp_path, monkeypatch)
-    sc = tmp_path / "scorecard.jsonl"
     rows = [dict(run_id=f"r{i}", date="2026-10-13", agent="coder", model="claude-sonnet-5",
                  billing_source="subscription", repo=repo, cost_usd=cost, pr_state="MERGED",
                  merged=True, survived=True, ci_first_pass=True, pr_number=i)
             for i, (repo, cost) in enumerate([("agent-platform", 0.50), ("deck-repo", 9.50)])]
-    sc.write_text("".join(json.dumps(r) + "\n" for r in rows))
-    monkeypatch.setattr(db, "SCORECARD", sc)
-    monkeypatch.setattr(db, "JUDGE", tmp_path / "absent2.jsonl")
+    monkeypatch.setattr(db.scorecard_mirror, "scorecard_rows", lambda: rows)
+    monkeypatch.setattr(db.scorecard_mirror, "judge_rows", lambda: [])
 
     scoped = overview_build._cost_performance_section(scope, False)
     assert "$0.50" in scoped

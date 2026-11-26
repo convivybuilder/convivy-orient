@@ -128,10 +128,12 @@ def spending_alert(snap: dict, thresholds: dict | None = None) -> dict | None:
         href="/spending")
 
 
-def kb_alerts(ev: dict | None, q: dict, thresholds: dict | None = None) -> list[dict]:
+def kb_alerts(ev: dict | None, q: dict | None, thresholds: dict | None = None) -> list[dict]:
     """Recall/MRR alerts from the golden-set eval, plus the null-result rate
     from live query stats. `ev` is kb_build.load_eval()'s result; `q` is
-    kb_build.load_query_stats()'s result.
+    kb_build.load_query_stats()'s result — `None` when the query mirror has
+    not completed its first sync, handled the same as `ev=None`: no alert,
+    never a healthy zero rate.
 
     `thresholds` defaults to `alert_policy_store.DEFAULTS` — pure, so a test
     calling this with two arguments (every existing caller) evaluates against
@@ -154,7 +156,7 @@ def kb_alerts(ev: dict | None, q: dict, thresholds: dict | None = None) -> list[
                     detail=f"{label} against the golden set is {shown} "
                            f"(good ≥{t['good_min'] * 100:.0f}%, warn ≥{t['warn_min'] * 100:.0f}%).",
                     href="/kb"))
-    rate = q.get("empty_rate")
+    rate = q.get("empty_rate") if q else None
     status = kb_build.empty_rate_status(rate)
     if status in ("warn", "bad"):
         out.append(_alert(

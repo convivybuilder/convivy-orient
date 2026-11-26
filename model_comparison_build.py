@@ -32,7 +32,10 @@ as a literal route in server.py (like `/crews/runs` and
 reason both of those are: that dispatcher calls its renderer with zero
 arguments. No static fallback, for the same reason `/engineering/policy`
 has none — a stale copy of a cost/completion figure is the one thing this
-page is built not to hold, so a render failure is a plain 500 instead.
+page is built not to hold. When the finished-run read itself fails
+(`library_client.LIBRARY_READ_ERRORS`), the page says run history is
+unavailable and shows no figure (E23, CQ·155); any other render failure is
+a plain 500.
 
 Full-tier only (server.py gates /model-comparison); a contractor gets 404.
 Linked from the Dashboards Overview grid (`overview_build`), not from the
@@ -45,11 +48,14 @@ from __future__ import annotations
 
 import datetime as dt
 from dataclasses import dataclass
+import logging
 from html import escape
 
 import design_system as ds
 import library_client
 import orient_time
+
+_logger = logging.getLogger(__name__)
 
 # A custom `?from=`/`?to=` is clamped to this regardless of what a
 # hand-edited URL asks for, so the Library read this drives stays bounded —
@@ -241,7 +247,19 @@ def _build_body(query: dict | None, scope: frozenset[str], whole_fleet: bool) ->
 
     since_dt = dt.datetime.combine(since, dt.time.min)
     until_dt = dt.datetime.combine(until, dt.time.max)
-    all_runs = library_client.list_finished_runs(since_dt, until_dt)
+    # A Library outage renders "unavailable" in place of the groups (E23,
+    # CQ·155): no figure is shown, so this is not the stale copy the module
+    # docstring rules out, and nothing local is read in its place.
+    try:
+        all_runs = library_client.list_finished_runs(since_dt, until_dt)
+    except library_client.LIBRARY_READ_ERRORS as exc:
+        _logger.warning("model_comparison_build: finished-run read failed (%s) — "
+                        "run history is unavailable this render", exc)
+        return (
+            '<div class="page-head"><h1>Model comparison</h1>'
+            '<p class="page-sub">Finished runs grouped by agent and model.</p></div>'
+            + ds.empty_state("Run history is unavailable: the Library could not be reached.")
+        )
 
     # Scope first, then the option list, then the project filter — in that
     # order, so the dropdown can only ever offer a project this viewer can

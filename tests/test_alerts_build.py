@@ -86,6 +86,13 @@ def test_kb_alerts_empty_rate_threshold():
     assert alerts[0]["severity"] == "bad"
 
 
+def test_kb_alerts_handles_an_unsynced_query_mirror_without_crashing():
+    """`q=None` (the kb_telemetry_mirror query mirror has never completed its
+    first sync) must not raise and must not fire the null-result alert —
+    unknown, never read as a healthy zero rate."""
+    assert ab.kb_alerts(None, None) == []
+
+
 # --- reused-threshold contract: alerts_build calls the source page's own status fn
 
 
@@ -120,6 +127,14 @@ def test_gather_isolates_a_broken_source(monkeypatch):
     monkeypatch.setattr(db, "load_latest_snapshot", lambda: {})
     monkeypatch.setattr(kb, "load_eval", lambda: None)
     monkeypatch.setattr(kb, "load_query_stats", lambda: {"empty_rate": None})
+    assert ab.gather(frozenset({"*"}), True) == []
+
+
+def test_gather_treats_an_unsynced_query_mirror_as_no_alert(monkeypatch):
+    monkeypatch.setattr(ch, "load_snapshot", lambda: ({}, []))
+    monkeypatch.setattr(db, "load_latest_snapshot", lambda: {})
+    monkeypatch.setattr(kb, "load_eval", lambda: None)
+    monkeypatch.setattr(kb, "load_query_stats", lambda: None)
     assert ab.gather(frozenset({"*"}), True) == []
 
 

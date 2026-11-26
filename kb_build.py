@@ -1,116 +1,52 @@
 #!/usr/bin/env python3.11
 """kb_build.py — KB retrieval observability dashboard (ARCH-121).
 
-Renders site/kb.html: how effectively the knowledge index serves agents. Three
+Renders site/kb.html: how effectively the knowledge index serves agents. Four
 panels:
 
   1. Retrieval quality — recall@k + MRR from the kb-eval golden-set harness,
      overall and broken down by query style (keyword vs natural-language) and
-     target doc kind, plus the current misses. This panel refreshes the eval by
-     running `kb-eval` (its own knowledge venv) before reading kb-eval.json.
+     target doc kind, plus the current misses. Reads the newest `kb-eval`
+     memory the Bosun's daily `kb-eval-report` job records in the Library's
+     Archives (CQ·184).
   2. Live queries — volume, null-result and hit-limit (truncation) rates,
      latency, the orchestrated-vs-interactive split, and the top null-result
-     queries (the searches worth fixing) from ~/.knowledge-index/kb-queries.jsonl.
+     queries (the searches worth fixing), from the local mirror
+     (`kb_telemetry_mirror.py`) of the Library's `kb-query` memories, posted
+     hourly by the Bosun's `kb-telemetry-post` job.
   3. Individuation coverage — per-profile docs baked into .claude/ vs matched
-     but left to live query, from kb-materializations.jsonl.
+     but left to live query, from the same mirror's `kb-materialization`
+     memories.
   4. KB write audit — the weekly `kb-audit` stream from the Library: a digest
      week reads clean, an alert week names the commits that bypassed both
      sanctioned write paths, and a window with no signal says the control did
      not run.
 
 Served full-tier only (server.py /kb route, same gate as /dashboard + /health).
-Daily launchd com.convivy.kb-observability. The running server reads the file
-per request, so no restart. Empty logs render as "no traffic yet" — the eval
-panel always has data.
+The running server reads the Library and the mirror per request (ARCH-182), so
+no restart. "Unavailable" (the Library didn't answer, or the mirror has never
+synced) is a distinct state from "empty" (answered, nothing recorded yet) —
+see each panel's own branch in `render`.
 """
 import datetime as dt
-import json
 import re
-import subprocess
 import sys
 from html import escape
-from pathlib import Path
 
 import alert_policy_store
 import design_system as ds
+import kb_telemetry_mirror
 import library_client
 import orient_time
-import paths
 from paths import STATE_ROOT
 
 OUT = STATE_ROOT / "site"
-HOME = Path.home()
-KB_EVAL_JSON = HOME / "Convivy" / "agent-runs" / "scorecard" / "kb-eval.json"
-QUERY_LOG = HOME / ".knowledge-index" / "kb-queries.jsonl"
-MAT_LOG = HOME / ".knowledge-index" / "kb-materializations.jsonl"
-
-# Resolved through paths.resolve_tool, not `HOME / ".local" / "bin" /
-# "kb-eval"` — that literal was the DEVELOPER symlink farm into the
-# agent-platform working checkout, reachable from this deploy-pinned launchd
-# job (com.convivy.kb-observability), which is what
-# issue_01M1DKJYHSH9FT1SBP9068MTT1 fixes.
-KB_EVAL_BIN = paths.resolve_tool("kb-eval")
 
 
-def _read_jsonl(path: Path) -> list[dict]:
-    rows = []
-    if path.exists():
-        for line in path.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if line:
-                try:
-                    rows.append(json.loads(line))
-                except json.JSONDecodeError:
-                    pass
-    return rows
-
-
-def refresh_eval() -> bool:
-    """Re-run the golden-set eval (its own knowledge venv) so kb-eval.json is
-    current before we render. Best-effort: on failure we render the last run,
-    but a non-zero exit or a raised exception is logged to stderr rather than
-    discarded, since a silently swallowed failure here is the same defect one
-    layer up (issue_01M1S3YSKJV3GCB8ZN4MQ7W16N).
-
-    Returns whether THIS call refreshed KB_EVAL_JSON (its mtime moved), not
-    whether the file exists — a stale file left over from before the harness
-    started failing exists on disk either way, so only the mtime comparison
-    tells a dead eval apart from a healthy one."""
-    if not KB_EVAL_BIN:
-        return False
-    before = _eval_json_mtime()
-    try:
-        result = subprocess.run([KB_EVAL_BIN], capture_output=True, timeout=180, check=False)
-        if result.returncode != 0:
-            stderr = result.stderr.decode("utf-8", "replace").strip()
-            if len(stderr) > 500:
-                stderr = stderr[:500] + " (truncated)"
-            print(f"kb-eval exited {result.returncode}: {stderr}", file=sys.stderr)
-    except Exception as exc:
-        print(f"kb-eval raised {exc!r}", file=sys.stderr)
-    after = _eval_json_mtime()
-    return after is not None and after != before
-
-
-def _eval_json_mtime() -> float | None:
-    """KB_EVAL_JSON's mtime, or None if it doesn't exist yet. Isolated from
-    refresh_eval's own try/except so a stat failure (permission change, the
-    scorecard directory going away) logs its own line instead of being
-    mistaken for a subprocess failure — and, like the subprocess failure,
-    must never propagate: build() has no handler of its own."""
-    try:
-        return KB_EVAL_JSON.stat().st_mtime
-    except FileNotFoundError:
-        return None
-    except OSError as exc:
-        print(f"kb-eval.json stat failed: {exc!r}", file=sys.stderr)
-        return None
-
-
-# This repo's own com.convivy.kb-observability.plist re-runs kb-eval and
-# regenerates this page's eval panel daily at 07:48 MST. 30h tolerates a
-# late-running harvest without hiding a feed that's gone dark for the better
-# part of two days.
+# The Bosun's own `kb-eval-report` job (com.convivy.kb-eval-report) regenerates
+# the golden-set eval and records it to the Library daily at 07:48 MST. 30h
+# tolerates a late-running harvest without hiding a feed that's gone dark for
+# the better part of two days.
 _STALLED_AFTER_HOURS = 30
 _EXPECTED_CADENCE = "daily (07:48 MST)"
 
@@ -135,12 +71,14 @@ def freshness(ev: dict | None) -> ds.Freshness:
 
 
 def load_eval() -> dict | None:
-    if KB_EVAL_JSON.exists():
-        try:
-            return json.loads(KB_EVAL_JSON.read_text(encoding="utf-8"))
-        except Exception:
-            return None
-    return None
+    """The newest `kb-eval` memory the Bosun's daily `kb-eval-report` job
+    records in the Library's Archives, or `None` when the Library has
+    recorded none yet. Raises on a Library failure
+    (`library_client.LIBRARY_READ_ERRORS`), as every other read in
+    `library_client` does — `live_html` is where that becomes the retrieval-
+    quality panel's own "unavailable" state rather than this "no eval yet"
+    one."""
+    return library_client.latest_platform_report("kb-eval")
 
 
 def _pctile(vals: list[float], p: float):
@@ -206,9 +144,9 @@ def mat_stats(rows: list[dict]) -> dict:
 # across cards and table headers; escaped at render time.
 TIPS = {
     # panel sources
-    "eval_panel": "Hand-authored golden set (agent-platform eval/kb-golden.jsonl) run through the real kb_search against the live index. Refreshed by running kb-eval at each build; written to kb-eval.json.",
-    "query_panel": "Every mcp-kb tool call the server logs to ~/.knowledge-index/kb-queries.jsonl, across interactive co sessions and dispatched agents.",
-    "mat_panel": "knowledge-ctx activations logged to ~/.knowledge-index/kb-materializations.jsonl. One row per project/profile; the latest activation wins.",
+    "eval_panel": "Hand-authored golden set (agent-platform eval/kb-golden.jsonl) run through the real kb_search against the live index. Refreshed daily by the Bosun's kb-eval-report job and read from the Library's Archives.",
+    "query_panel": "Every mcp-kb tool call, across interactive co sessions and dispatched agents, mirrored from the Library's kb-query memories (posted hourly by the Bosun's kb-telemetry-post job).",
+    "mat_panel": "knowledge-ctx activations, mirrored from the Library's kb-materialization memories (the same kb-telemetry-post job). One row per project/profile; the latest activation wins.",
     "audit_panel": "The weekly KB write audit (agent-platform kb_audit), read from the Library's kb-audit stream. A digest is a clean week; an alert names the commits that reached main by neither the cage nor a PR merge.",
     # retrieval quality
     "recall1": "Share of golden queries whose expected doc comes back as the top search result.",
@@ -442,9 +380,9 @@ def _audit_panel(rows: list[library_client.SignalRecord] | None, now: dt.datetim
     return f'<section>{head}{stamp}{body}</section>'
 
 
-def render(ev: dict | None, q: dict, m: dict, thresholds: dict | None = None,
+def render(ev: dict | None, q: dict | None, m: dict | None, thresholds: dict | None = None,
            audit: list[library_client.SignalRecord] | None = None,
-           whole_fleet: bool = True) -> str:
+           whole_fleet: bool = True, eval_unavailable: bool = False) -> str:
     """`thresholds` defaults to `alert_policy_store.DEFAULTS` — pure, so a
     test calling this with three arguments (every existing caller) renders
     against the shipped default with no control_db touched. `live_html()`
@@ -456,11 +394,22 @@ def render(ev: dict | None, q: dict, m: dict, thresholds: dict | None = None,
     unavailable, so a caller that omits the stream cannot show a clean audit
     by omission.
 
+    **Unavailable is a distinct state from empty, for every panel sourced from
+    the Library or its mirror.** `eval_unavailable=True` (the Library raised
+    reading `kb-eval`) renders panel 1 as unavailable regardless of `ev`;
+    `q is None`/`m is None` (the `kb_telemetry_mirror` mirror has never
+    completed its first sync) render panels 2/3 as unavailable — distinct
+    from `q["total"] == 0`/`m["total"] == 0`, a mirror that has synced and
+    found nothing yet. None of these must read as "no traffic yet" or "no
+    eval yet", which is what a genuinely quiet feed looks like. Panel 4
+    already draws exactly this distinction (`_audit_panel`'s `rows is None`
+    vs `rows == []`); the other three panels follow it here.
+
     **`whole_fleet` (E19·4, issue_01M35K5JQ7Z7MHYZGWRSB5F85M) gates panels 1,
     2 and 4** (retrieval quality, live queries, the KB write audit): each is
     a corpus-wide or repo-wide figure with no per-project breakdown this file
     can filter it by — the golden-set eval runs over the whole KB, the query
-    log has no product field, and the write audit is about commits to the
+    mirror has no product field, and the write audit is about commits to the
     shared `convivy/knowledge` repo, not a product repo. Panel 3
     (individuation coverage) is filtered to `scope` by its caller
     (`live_html`/`build`) before it ever reaches here — `m`'s `profiles` are
@@ -474,6 +423,11 @@ def render(ev: dict | None, q: dict, m: dict, thresholds: dict | None = None,
     # Panel 1 — retrieval quality.
     if not whole_fleet:
         eval_panel = f'<section><h2>Retrieval quality</h2>{scoped_note}</section>'
+    elif eval_unavailable:
+        eval_panel = (f'<section><h2>{_tip("Retrieval quality", TIPS["eval_panel"])}</h2>'
+                      + ds.error_state("Retrieval quality is unavailable: the Library did "
+                                       "not answer.")
+                      + '</section>')
     elif ev:
         o = ev["overall"]
         k = ev["k"]
@@ -540,11 +494,17 @@ def render(ev: dict | None, q: dict, m: dict, thresholds: dict | None = None,
     <p class="sub">eval generated {gen}</p>
   </section>"""
     else:
-        eval_panel = '<section><h2>Retrieval quality</h2><p class="muted">No kb-eval.json yet — run <code>kb-eval</code>.</p></section>'
+        eval_panel = ('<section><h2>Retrieval quality</h2><p class="muted">'
+                      'No kb-eval report recorded yet.</p></section>')
 
     # Panel 2 — live queries.
     if not whole_fleet:
         q_panel = f'<section><h2>Live queries</h2>{scoped_note}</section>'
+    elif q is None:
+        q_panel = (f'<section><h2>{_tip("Live queries", TIPS["query_panel"])}</h2>'
+                  + ds.error_state("Live queries are unavailable: the query mirror has not "
+                                   "completed its first sync.")
+                  + '</section>')
     elif q["total"]:
         span = ""
         if q["first"] and q["last"]:
@@ -578,11 +538,16 @@ def render(ev: dict | None, q: dict, m: dict, thresholds: dict | None = None,
     {null_block}
   </section>"""
     else:
-        q_panel = ('<section><h2>Live queries</h2><p class="muted">No query traffic logged yet. '
-                   'kb-queries.jsonl fills as co sessions cycle onto the instrumented server.</p></section>')
+        q_panel = ('<section><h2>Live queries</h2><p class="muted">No query traffic '
+                   'mirrored yet.</p></section>')
 
     # Panel 3 — individuation coverage.
-    if m["total"]:
+    if m is None:
+        m_panel = (f'<section><h2>{_tip("Individuation coverage", TIPS["mat_panel"])}</h2>'
+                  + ds.error_state("Individuation coverage is unavailable: the "
+                                   "materializations mirror has not completed its first sync.")
+                  + '</section>')
+    elif m["total"]:
         outcomes = " · ".join(f"{escape(k)} {v}" for k, v in sorted(m["by_outcome"].items()))
         prof_rows = "".join(
             f'<tr><td data-label="Profile" class="k">{escape(p["project"] or "")}/{escape(p["profile"] or "")}</td>'
@@ -604,8 +569,9 @@ def render(ev: dict | None, q: dict, m: dict, thresholds: dict | None = None,
     <p class="sub">"baked in" = agents+skills written to .claude/; "live-only" = docs the profile matched but left to MCP query.</p>
   </section>"""
     else:
-        m_panel = ('<section><h2>Individuation coverage</h2><p class="muted">No individuations logged yet. '
-                   'kb-materializations.jsonl fills as <code>knowledge-ctx use</code> runs on session start.</p></section>')
+        m_panel = ('<section><h2>Individuation coverage</h2><p class="muted">No individuations '
+                   'mirrored yet. Fills as <code>knowledge-ctx use</code> runs on session start.'
+                   '</p></section>')
 
     if whole_fleet:
         audit_panel = _audit_panel(audit, dt.datetime.now(dt.timezone.utc).replace(tzinfo=None))
@@ -639,23 +605,36 @@ def render(ev: dict | None, q: dict, m: dict, thresholds: dict | None = None,
     )
 
 
-def load_query_stats() -> dict:
-    """query_stats() over the current live query log. Reused by alerts_build.py's
-    /alerts evaluator so it reads the exact same aggregation this page renders
-    from, not a re-implementation of it."""
-    return query_stats(_read_jsonl(QUERY_LOG))
+def load_query_stats() -> dict | None:
+    """query_stats() over the mirrored kb-query rows (`kb_telemetry_mirror.
+    query_rows()`), or `None` when that mirror has not completed its first
+    sync — distinct from a sync that completed and found zero rows, which
+    still reaches `query_stats([])`'s ordinary empty aggregate. Reused by
+    alerts_build.py's /alerts evaluator, which must treat `None` the same
+    way: unavailable, never a healthy zero rate."""
+    rows = kb_telemetry_mirror.query_rows()
+    if rows is None:
+        return None
+    return query_stats(rows)
 
 
 def live_html(scope: frozenset[str] = frozenset(), whole_fleet: bool = True) -> str:
-    """Render /kb from current data at request time (ARCH-182). Cheap: reads the
-    last eval JSON + the live query and individuation logs — so the query/latency
-    stats are truly current, not frozen at the daily build. refresh_eval() (the
-    heavy golden-set re-run) stays in the scheduled build(); build() also writes
-    the static file as a fallback.
+    """Render /kb from current data at request time (ARCH-182). Cheap: one
+    Library read for the eval report plus two local mirror reads for the
+    query/materialization rows — no heavy producer runs here; the Bosun's
+    `kb-eval-report` and `kb-telemetry-post` jobs own that, and
+    `kb_telemetry_mirror.sync_forever()` keeps the mirror current. build()
+    writes the static file as a fallback.
 
     Fetches the live recall/MRR threshold fresh on every call (no cache) so a
     write made from this same page's own form reaches every colored cell and
     the write form's displayed values on the very next request.
+
+    A Library outage reading the eval report
+    (`library_client.LIBRARY_READ_ERRORS`) renders panel 1 as unavailable
+    rather than "no eval yet" (`render`'s `eval_unavailable`); the mirror
+    reads below never raise (a local file read), so there is nothing else to
+    catch here.
 
     `scope`/`whole_fleet` (E19·4, issue_01M35K5JQ7Z7MHYZGWRSB5F85M): the
     materializations rows are filtered to `scope` (each row carries a
@@ -663,31 +642,38 @@ def live_html(scope: frozenset[str] = frozenset(), whole_fleet: bool = True) -> 
     `whole_fleet` gate hides the three corpus-/repo-wide panels it can't
     filter at all."""
     thresholds = alert_policy_store.get("kb.recall")
-    mat_rows = _read_jsonl(MAT_LOG)
-    if not whole_fleet:
+    eval_unavailable = False
+    try:
+        ev = load_eval()
+    except library_client.LIBRARY_READ_ERRORS:
+        ev = None
+        eval_unavailable = True
+    q = load_query_stats()
+    mat_rows = kb_telemetry_mirror.mat_rows()
+    if mat_rows is not None and not whole_fleet:
         mat_rows = [r for r in mat_rows if r.get("project") in scope]
-    return render(load_eval(), load_query_stats(), mat_stats(mat_rows), thresholds,
-                  audit=load_audit(), whole_fleet=whole_fleet)
+    m = mat_stats(mat_rows) if mat_rows is not None else None
+    return render(ev, q, m, thresholds, audit=load_audit(),
+                  whole_fleet=whole_fleet, eval_unavailable=eval_unavailable)
 
 
 def build() -> None:
-    """Refreshes the golden-set eval (the heavy, scheduled part of this job),
-    then writes the STATIC FALLBACK deliberately empty (E19·4,
+    """Writes the STATIC FALLBACK deliberately empty (E19·4,
     issue_01M35K5JQ7Z7MHYZGWRSB5F85M) — this used to write the current, real,
     unscoped report (including every project's individuation-coverage row),
     which a scoped viewer would see on any live-render failure (the same leak
-    class 26bb079 fixed for crews/signals/engineering/roster). `refresh_eval`
-    still runs on every scheduled build so the golden-set numbers the live
-    page reads stay current; only the file this writes is now empty."""
+    class 26bb079 fixed for crews/signals/engineering/roster). The golden-set
+    eval itself is refreshed by the Bosun's own `kb-eval-report` job, not by
+    this build — `live_html()` reads it fresh from the Library on every
+    request, so there is nothing left for a scheduled run of this file to
+    refresh."""
     OUT.mkdir(parents=True, exist_ok=True)
-    refreshed = refresh_eval()
     fallback = ds.page_shell(
         title="KB retrieval", nav_html=ds.nav_component("/kb", "full"),
         body=ds.empty_state("Live view unavailable — reload in a moment."),
         extra_css=_PAGE_CSS)
     (OUT / "kb.html").write_text(fallback, encoding="utf-8")
-    print(f"Wrote site/kb.html (empty static fallback, eval_refreshed="
-          f"{'yes' if refreshed else 'no'}).")
+    print("Wrote site/kb.html (empty static fallback).")
 
 
 if __name__ == "__main__":

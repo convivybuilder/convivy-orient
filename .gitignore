@@ -13,6 +13,10 @@ ingest-tokens.json
 # not worth versioning.
 site/
 
+# Orient's copy of the frozen ARCH log (engineering_build.ARCH_LOG), which sits in
+# ORIENT_STATE_ROOT. An install may set that root to this checkout.
+arch-log/
+
 # Python + macOS cruft
 __pycache__/
 *.pyc
@@ -65,6 +69,13 @@ roles.json*
 # The tailnet listener's bind config (CQ·150, E21) — same untracked-with-an-
 # .example-template convention as the three above, same trailing-glob reason.
 tailnet.json*
+
+# The kb-document-api statement-signing private key (CQ·195,
+# platform/contracts/library-protocol §2.2). Lives at
+# ORIENT_CONFIG_ROOT/kb-statement-key.pem, made once by a person with
+# `bin/orient-make-statement-key` — never committed. The config root is the
+# primary checkout today, same reason as jwt.json/tiers.json/roles.json above.
+kb-statement-key.pem
 
 # Agent platform: .claude/ is individuated locally by `knowledge-ctx use <profile>`
 # (agents, skills, settings) — regenerated on every dispatch, not committed. This

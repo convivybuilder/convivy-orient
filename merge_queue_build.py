@@ -4,95 +4,71 @@
 Every open PR across the org, in the box, so the operator's merge queue lives here instead
 of scattered across github.com — the durable form of the "print ready-PR URLs
 every turn" habit (the queue IS the list, and it survives a session close). Rows
-sort by most-recent activity (updated_at desc, the operator 2026-07-17); the CI-green +
-conflict-free ones carry a ✓ badge and the "Ready" filter chip.
+sort by most-recent activity (produced_at desc, falling back to ingested_at when
+a row carries no produced_at — see `_activity_at` — then created_at to break a
+tie); the CI-green + conflict-free ones carry a ✓ badge and the "Ready" filter chip.
 
-Source (the operator's 2026-07-17 fork): the list is derived LIVE from the GitHub engine —
-`gh search prs` for the repos that have open PRs, then `gh pr list` per repo for
-each PR's review decision + CI rollup — TTL-cached so a page reload doesn't
-re-shell. This is the read-side step: the box reads the engine's state. The
-memory-first `pr_ready` signal (a co writes it at cycle-clear) lands with the
-step-5 authorship cutover; until then the engine's own reviewDecision +
-statusCheckRollup are the accurate source.
+Source (CQ·180, replacing the `gh search prs` + `gh pr list` read this module shelled
+out to before): the list is read live from the Library's `GET /signals/pr-state`
+(`library_client.list_pr_state`), the Keel's own GitHub capture — TTL-cached so a
+page reload doesn't re-fetch. This is the read-side step: the box reads the Keel's
+state, which holds no GitHub credential of Orient's own (CQ·111). Review clearance
+(2026-11-16, replacing the deferred `pr_ready` signal this paragraph used to name)
+reads `library_client.list_review_records`, the Library's record of what
+`agentctl review-post` posted — our reviewers verdict through that tool, not a
+GitHub review, so the GitHub `review_decision` field stays uninformative (CQ·180
+comment 6490) and `_classify` no longer reads it.
 
 Full-tier only (server.py's _full_only_routes), same posture as /engineering/changelog:
-a contractor gets a plain 404. This module shells out to `gh` (the mini's login) and
-renders; it never writes. No merge/close actions here — those are step 4, human-gated.
+a contractor gets a plain 404. This module reads the Library and renders; it never
+writes. No merge/close actions here — those are step 4, human-gated.
 """
 from __future__ import annotations
 
-import json
-import subprocess
+import datetime as dt
+import logging
 import time
 from html import escape
 
 import crew_registry
 import design_system as ds
+import library_client
 import orient_time
 from url_safety import safe_http_url
 from paths import STATE_ROOT
 
 SITE = STATE_ROOT / "site"
+_logger = logging.getLogger(__name__)
 
-_GH_TIMEOUT = 20
 _CACHE_TTL = 180  # seconds; a merge queue a few minutes stale is fine
-_PR_LIST_FIELDS = ("number,title,url,isDraft,createdAt,updatedAt,author,reviewDecision,"
-                   "mergeable,statusCheckRollup,headRefOid")
+# A read with no produced_at/created_at sorts as though it happened at the
+# dawn of time rather than crashing the sort or floating to the top.
+_MIN_DT = dt.datetime.min
 
 # module-level TTL cache: (fetched_at, rows) — time.time() is fine in app code
 # (control_db.new_ulid makes the same call); this is not a resumable workflow.
 _cache: tuple[float, list[dict]] | None = None
 
 
-# --- fetch (live from the GitHub engine) --------------------------------------
+# --- fetch (live from the Library) --------------------------------------------
 
 
-def _gh(args: list[str]) -> list | dict | None:
-    """Run a `gh` command returning JSON. None on any failure — a single repo's
-    fetch failing must not blank the whole queue."""
-    try:
-        out = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=_GH_TIMEOUT)
-    except Exception:
-        return None
-    if out.returncode != 0:
-        return None
-    text = out.stdout.strip()
-    if not text:
-        return []
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        return None
-
-
-def _repos_with_open_prs() -> list[str]:
-    """One org-wide search for the repos that currently have an open PR, so the
-    per-repo enrichment only hits repos that need it."""
-    data = _gh(["search", "prs", "--owner", crew_registry.DEFAULT_GITHUB_ORG, "--state", "open",
-                "--limit", "200", "--json", "repository"])
-    if not isinstance(data, list):
-        return []
-    return sorted({p.get("repository", {}).get("name", "") for p in data} - {""})
-
-
-def _open_prs_for_repo(repo: str) -> list[dict]:
-    data = _gh(["pr", "list", "--repo", f"{crew_registry.repo_github_owner(repo)}/{repo}", "--state", "open",
-                "--limit", "100", "--json", _PR_LIST_FIELDS])
-    if not isinstance(data, list):
-        return []
-    for pr in data:
-        pr["repo"] = repo
-    return data
+def _bare_repo(repo: str) -> str:
+    """`"convivy/alpha"` → `"alpha"` — every row off `library_client.
+    list_pr_state` carries the owner-prefixed form; every other reader in
+    this module (scope filtering, chips, the `data-repo` attribute) works in
+    the bare-repo-name space `crew_registry.repos_in_scope` resolves into."""
+    return repo.rsplit("/", 1)[-1]
 
 
 def cached_open_prs() -> list[dict] | None:
     """The cached PR list if it is warm, else None. NEVER fetches.
 
     This exists for the Home "waiting on you" strip (ARCH-362 Phase 2). Home is
-    the most-requested page on the site, and `_fetch_open_prs` fans out one `gh`
-    call per repo with a 20s timeout each — so calling it from Home on a cold
-    cache would block the landing page for seconds, which is the exact regression
-    class behind the unresolved team.convivy.com slowness.
+    the most-requested page on the site, and `_fetch_open_prs` makes a Library
+    request on a cold cache — so calling it from Home on a cold cache would
+    block the landing page, which is the exact regression class behind the
+    unresolved team.convivy.com slowness this cache was added to avoid.
 
     So the strip reads the cache opportunistically: warm, it shows a real count;
     cold, it shows no number and links through to the page, which does the fetch.
@@ -103,67 +79,174 @@ def cached_open_prs() -> list[dict] | None:
     return None
 
 
+def _read_review_records(row: library_client.PrStateRow) -> list[library_client.ReviewRecord] | None:
+    """This PR's review records, or `None` if the read itself failed.
+
+    `_classify` treats `None` distinctly from an empty list: an empty list
+    is "nobody has reviewed this yet" (awaiting review), `None` is "this
+    client cannot say" and must never be read as clear (2026-11-16,
+    agent-platform #1233 — the operator saw a PR both reviewers had sent
+    back show as ready to merge because the old rule never asked review at
+    all)."""
+    try:
+        return library_client.list_review_records(f"github:{row.repo}", row.number)
+    except library_client.LIBRARY_READ_ERRORS as exc:
+        _logger.warning("merge_queue_build: review-records read failed for %s#%s (%s)",
+                        row.repo, row.number, exc)
+        return None
+
+
 def _fetch_open_prs(force: bool = False) -> list[dict]:
-    """The assembled, classified open-PR list, TTL-cached."""
+    """The assembled, classified open-PR list, TTL-cached. One
+    `list_review_records` call per open PR, made here inside the cached
+    fetch so a page reload within the TTL re-reads neither the PR list nor
+    its reviews (2026-11-16)."""
     global _cache
     now = time.time()
     if not force and _cache is not None and (now - _cache[0]) < _CACHE_TTL:
         return _cache[1]
-    rows: list[dict] = []
-    for repo in _repos_with_open_prs():
-        for pr in _open_prs_for_repo(repo):
-            rows.append(_classify(pr))
-    # Most recent activity first (the operator 2026-07-17). ISO-8601 timestamps sort
-    # lexicographically in chronological order, so a plain reverse string sort on
-    # updated_at is newest-first; created_at breaks a tie. The cleared/blocked
-    # status stays a per-card badge + the "Ready" chip, not the sort key.
-    rows.sort(key=lambda r: (r["updated_at"] or r["created_at"], r["created_at"]), reverse=True)
+    rows = [_classify(r, _read_review_records(r))
+            for r in library_client.list_pr_state(closed_within_days=0)]
+    # Most recent activity first (the operator 2026-07-17). `updated_at` on a
+    # row is `produced_at` falling back to `ingested_at` (`_activity_at`) — the
+    # Library's `pr-state` route serves neither a GitHub `updatedAt` nor
+    # anything else that moves on a comment the way `updatedAt` used to; see
+    # `_classify`. `created_at` breaks a tie. The cleared/blocked status stays
+    # a per-card badge + the "Ready" chip, not the sort key.
+    rows.sort(key=lambda r: (r["updated_at"] or _MIN_DT, r["created_at"] or _MIN_DT), reverse=True)
     _cache = (now, rows)
     return rows
 
 
 # --- classification (pure) ----------------------------------------------------
 
+# A single resolved `ci_conclusion` (the Library's own GitHub Actions
+# vocabulary, lowercase — matching what `code_health_build.ci_health` already
+# reads off `gh run list --json conclusion`) replaces the old `statusCheckRollup`
+# scan: one finished conclusion is already the priority decision a rollup used
+# to need several rows to reach.
+_CI_FAILING_CONCLUSIONS = frozenset(
+    {"failure", "cancelled", "timed_out", "action_required", "startup_failure"})
+_CI_PASSING_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
 
-def _ci_status(rollup) -> str:
-    """Roll a statusCheckRollup list up to passing | failing | pending | none, by
-    PRIORITY not array order: any failure → failing; else any pending → pending;
-    else any success → passing. Scan the whole list before deciding — a failing
-    check that sorts after a pending one must still make the PR read failing."""
-    if not isinstance(rollup, list) or not rollup:
-        return "none"
-    any_ok = any_pending = False
-    for c in rollup:
-        # CheckRun carries status/conclusion; StatusContext carries state.
-        state = (c.get("state") or "").upper()
-        conclusion = (c.get("conclusion") or "").upper()
-        status = (c.get("status") or "").upper()
-        if state in ("FAILURE", "ERROR") or conclusion in (
-                "FAILURE", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"):
-            return "failing"  # a single failure fails the rollup, regardless of the rest
-        if state in ("PENDING", "EXPECTED") or (status and status != "COMPLETED"):
-            any_pending = True
-        elif state == "SUCCESS" or conclusion in ("SUCCESS", "NEUTRAL", "SKIPPED"):
-            any_ok = True
-    if any_pending:
+
+def _ci_status(row: library_client.PrStateRow) -> str:
+    """passing | failing | pending | none, from a `PrStateRow`'s
+    `ci_conclusion`/`ci_captured`/`ci_capture_stale` (CQ·180, replacing the
+    `statusCheckRollup` scan this read before). A resolved conclusion decides
+    it outright; absent one, `ci_captured and not ci_capture_stale` means
+    capture is live and no run is recorded against this commit yet (pending).
+    Anything else means this client cannot say (none): the Library captures
+    no CI for this repo, or capture has recorded nothing since this head
+    appeared, which is also how the minutes after any push read until the
+    next capture cycle. The label says "CI unknown" for both, since "no CI"
+    would be false for the second (the route's docstring in the Library's
+    `app.py` defines these states)."""
+    conclusion = (row.ci_conclusion or "").lower()
+    if conclusion in _CI_FAILING_CONCLUSIONS:
+        return "failing"
+    if conclusion in _CI_PASSING_CONCLUSIONS:
+        return "passing"
+    if row.ci_captured and not row.ci_capture_stale:
         return "pending"
-    return "passing" if any_ok else "pending"
+    return "none"
 
 
-def _classify(pr: dict) -> dict:
-    # `reviewDecision` is informational only: our review cycle posts verdicts as
-    # PR comments, not GitHub review approvals, so an in-box-cleared PR still reads
-    # REVIEW_REQUIRED here. The structured "our cycle cleared" signal is `pr_ready`,
-    # deferred to the step-5 authorship cutover (the operator 2026-07-17). So step-3 readiness
-    # is MECHANICAL — CI green, no conflict, not a draft — and the human applies the
-    # in-box review judgment on top.
-    decision = (pr.get("reviewDecision") or "").upper()
-    ci = _ci_status(pr.get("statusCheckRollup"))
-    mergeable = (pr.get("mergeable") or "").upper()
-    draft = bool(pr.get("isDraft"))
-    conflicting = mergeable == "CONFLICTING"
-    changes = decision == "CHANGES_REQUESTED"
-    cleared = ci == "passing" and not draft and not conflicting
+def _activity_at(row: library_client.PrStateRow) -> dt.datetime | None:
+    """The row's own stand-in for a GitHub `updatedAt`: `produced_at` (the
+    PR's own `updated_at` at the moment capture saw it change — CQ·180,
+    `bin/pr-state-capture.emit`'s `produced_at=row["updated_at"]`), falling
+    back to `ingested_at` when a row carries none."""
+    return row.produced_at or row.ingested_at
+
+
+# The two roles every review cycle runs, and the only ones `_review_status`
+# checks (2026-11-16): a PR with no record at all from a role not in this
+# set would otherwise never clear, and no cycle here posts one.
+_REVIEW_ROLES = ("reviewer", "security-reviewer")
+
+
+# git's minimum default abbreviation length; agent-platform's
+# review_protocol._MIN_SHA_PREFIX, which the merge gate applies.
+_MIN_SHA_PREFIX = 7
+
+
+def _ref_matches(ref: str, head: str) -> bool:
+    """Same commit, prefix-matched in either direction: a short local sha
+    and the Library's full one both appear across these records. This is
+    agent-platform's review_protocol._sha_match, the rule the merge gate
+    applies: both non-empty, both at least _MIN_SHA_PREFIX characters, so a
+    short coincidence never reads a stale review as current (reviewer,
+    PR #456 round 1)."""
+    if not ref or not head:
+        return False
+    if len(ref) < _MIN_SHA_PREFIX or len(head) < _MIN_SHA_PREFIX:
+        return False
+    return ref == head or ref.startswith(head) or head.startswith(ref)
+
+
+def _role_status(records: list[library_client.ReviewRecord], role: str, head: str) -> str:
+    """approved | awaiting | changes_requested | stale, for one role's newest
+    record (`records` is newest-first, the route's own order). `stale` wins
+    over the verdict whenever the ref doesn't match: an old APPROVE is not a
+    current one."""
+    newest = next((r for r in records if r.role == role), None)
+    if newest is None:
+        return "awaiting"
+    if not _ref_matches(newest.reviewed_ref, head):
+        return "stale"
+    if newest.verdict == "REQUEST_CHANGES":
+        return "changes_requested"
+    if newest.verdict == "APPROVE" and newest.auth == "run-verified":
+        return "approved"
+    return "awaiting"
+
+
+def _review_status(row: library_client.PrStateRow,
+                    records: list[library_client.ReviewRecord] | None) -> str:
+    """approved | awaiting | changes_requested | stale | unavailable, across
+    both required roles — the rule `agentctl review-status` applies (the
+    defect this fixes, 2026-11-16: convivy/agent-platform PR 1233 read
+    "cleared" with both roles REQUEST_CHANGES at head, because this function
+    did not exist and `_classify` never asked review at all).
+
+    `records` is `None` when the read itself failed: `unavailable`, never
+    folded into `awaiting`, so a Library hiccup cannot read as "nobody has
+    reviewed this yet" and clear nothing by omission. Among the two roles,
+    `awaiting` outranks `changes_requested`, which outranks `stale`: the
+    worst-known state is what the operator needs to see first."""
+    if records is None:
+        return "unavailable"
+    statuses = {_role_status(records, role, row.head_sha) for role in _REVIEW_ROLES}
+    if "awaiting" in statuses:
+        return "awaiting"
+    if "changes_requested" in statuses:
+        return "changes_requested"
+    if "stale" in statuses:
+        return "stale"
+    return "approved"
+
+
+def _classify(row: library_client.PrStateRow,
+              review_records: list[library_client.ReviewRecord] | None) -> dict:
+    # Cleared means mergeable by a human's own rules, not just by GitHub's:
+    # CI green, no conflict, not a draft, AND both required roles' newest
+    # record at this exact head is a run-verified APPROVE (`_review_status`).
+    # Before 2026-11-16 this read CI/conflict/draft alone and left review
+    # judgment to the human looking at the "Ready" badge — which is exactly
+    # how convivy/agent-platform PR 1233 showed "cleared" with both
+    # reviewers at REQUEST_CHANGES.
+    review = _review_status(row, review_records)
+    ci = _ci_status(row)
+    # REST `mergeable_state` vocabulary (CQ·180), lowercase, replacing the old
+    # GraphQL `CONFLICTING`/`MERGEABLE`: "blocked" is the common, non-conflict
+    # case on every convivy repo (its ruleset reserves `main` for the
+    # operator) and must not read as a conflict; null is not one either —
+    # only "dirty" is.
+    mergeable = row.mergeable or ""
+    draft = row.draft
+    conflicting = mergeable == "dirty"
+    cleared = ci == "passing" and not draft and not conflicting and review == "approved"
     if cleared:
         group = "cleared"
     elif draft:
@@ -173,55 +256,69 @@ def _classify(pr: dict) -> dict:
     else:
         group = "in-cycle"
     return {
-        "repo": pr.get("repo", ""),
-        "number": pr.get("number"),
-        "title": pr.get("title") or "",
-        "url": pr.get("url") or "",
-        "author": (pr.get("author") or {}).get("login") or "unknown",
-        "created_at": pr.get("createdAt") or "",
-        "updated_at": pr.get("updatedAt") or "",
-        "decision": decision, "ci": ci, "mergeable": mergeable,
-        "draft": draft, "conflicting": conflicting, "changes": changes,
+        "repo": _bare_repo(row.repo),
+        "number": row.number,
+        "title": row.title,
+        "url": f"https://github.com/{row.repo}/pull/{row.number}",
+        "author": row.author,
+        "created_at": row.created_at,
+        "updated_at": _activity_at(row),
+        "ci": ci, "mergeable": mergeable,
+        "draft": draft, "conflicting": conflicting, "review": review,
         "cleared": cleared, "group": group,
     }
 
 
 # --- render -------------------------------------------------------------------
 
-_CI_LABEL = {"passing": "CI green", "failing": "CI failing", "pending": "CI running", "none": "no CI"}
-_DECISION_LABEL = {"APPROVED": "approved", "CHANGES_REQUESTED": "changes requested",
-                   "REVIEW_REQUIRED": "review pending", "": "review pending"}
+_CI_LABEL = {"passing": "CI green", "failing": "CI failing", "pending": "CI running", "none": "CI unknown"}
+_REVIEW_REASON = {"awaiting": "awaiting review", "changes_requested": "changes requested",
+                  "stale": "review is stale"}
 
 
 def _reason(r: dict) -> str:
-    """The one-line 'why it is / isn't ready' shown under the title. Mechanical
-    readiness (CI + conflict + draft); review clearance is the human's call until
-    the pr_ready signal lands (step 5), so an APPROVED decision is a bonus note,
-    never the gate."""
+    """The one-line 'why it is / isn't ready' shown under the title.
+
+    A failed review-records read reads as exactly that, whatever CI and
+    conflict say — this client cannot tell the operator anything it would
+    stand behind (2026-11-16). Otherwise, review wording is added only when
+    review is the one thing standing between this PR and `cleared`: CI
+    green, no conflict, not a draft, but `_review_status` isn't `approved`.
+    A PR that's blocked or still a draft already has its own, more useful
+    reason, and doesn't need review's on top of it."""
     if r["cleared"]:
-        return "CI green · no conflicts — approved" if r["decision"] == "APPROVED" else "CI green · no conflicts"
+        return "CI green · no conflicts · approved"
+    if r["review"] == "unavailable":
+        return "review status unavailable"
     bits = [_CI_LABEL.get(r["ci"], r["ci"])]
     if r["conflicting"]:
         bits.append("merge conflict")
-    if r["changes"]:
-        bits.append("changes requested")
     if r["draft"]:
         bits.append("draft")
+    if r["ci"] == "passing" and not r["conflicting"] and not r["draft"]:
+        bits.append(_REVIEW_REASON[r["review"]])
     return " · ".join(bits)
 
 
-def _short_date(iso: str) -> str:
-    """An ISO-8601 timestamp → a short 'Jul 18' date in MST; the raw string if
-    unparseable.
+def _short_date(value: object) -> str:
+    """A naive-UTC `datetime` or an ISO-8601 string → a short 'Jul 18' date in
+    MST; "—" if unparseable or absent. Takes both shapes because `project_build`
+    still passes this an ISO string straight off a `git log` read, while every
+    row in this module carries a `datetime` from `library_client` (CQ·180).
+
+    `assume_utc=True` is always safe here: a tz-aware input (every ISO string
+    this module has ever been handed carries a `Z` or an offset) already has
+    `tzinfo` set, so `to_mst` ignores the flag for it; it matters only for the
+    naive-UTC `datetime`s `library_client._iso` now hands back.
 
     GitHub sends UTC. Formatting that directly put every PR opened or merged
     after 17:00 MST on the FOLLOWING day, which is the window most of our merges
     land in — so the page was reliably wrong for exactly the rows the operator looks at.
     """
-    if not iso:
+    if not value:
         return "—"
-    when = orient_time.to_mst(iso)
-    return when.strftime("%b %-d") if when else iso[:10]
+    when = orient_time.to_mst(value, assume_utc=True)
+    return when.strftime("%b %-d") if when else "—"
 
 
 def _row(r: dict) -> str:
@@ -276,11 +373,30 @@ def _page(rows: list[dict]) -> str:
     <div class="feed" id="feed">{block}
       <div class="empty" id="empty">Nothing matching in this filter.</div>
     </div>
-    <div class="footnote">Open PRs read live from the GitHub engine (review decision + CI status),
-    most-recent activity first. Merge stays on github.com until the in-box merge
+    <div class="footnote">Open PRs read live from the Library's GitHub capture (mergeable state +
+    CI conclusion), most-recent activity first. Merge stays on github.com until the in-box merge
     action ships (ARCH-359 step 4). Signed in as <strong>__WHOAMI__</strong>.</div>
   </div>
 <script>{_JS}</script>
+</div>'''
+    return ds.page_shell(title="Merge queue",
+                         nav_html=ds.nav_component("/engineering/merge-queue", "full"),
+                         body=body, extra_css=_CSS)
+
+
+def _unavailable_html() -> str:
+    """The merge queue's own "unavailable" render (CQ·180, E23): a Library
+    outage must read distinctly from "nothing open" — the old `_gh` helper
+    swallowed every failure into an empty list, which is exactly the
+    collapse this function exists to stop carrying forward."""
+    body = f'''<div class="mq">
+  <header class="mq-head">
+    <div class="eyebrow-line"><span class="dot"></span>team.convivy.com / engineering / merge queue</div>
+    <h1>Merge queue</h1>
+  </header>
+  <div class="wrap">
+    {ds.error_state("The merge queue is unavailable — the Library could not be reached.")}
+  </div>
 </div>'''
     return ds.page_shell(title="Merge queue",
                          nav_html=ds.nav_component("/engineering/merge-queue", "full"),
@@ -291,11 +407,18 @@ def live_html(scope: frozenset[str] = frozenset(), whole_fleet: bool = True) -> 
     """/engineering/merge-queue — the org's open PRs, most-recent activity
     first, restricted to `scope` (E19·4, issue_01M35K5JQ7Z7MHYZGWRSB5F85M):
     a PR whose repo the registry lists under no project in `scope` is
-    dropped before any count, chip or card is built from it."""
+    dropped before any count, chip or card is built from it.
+
+    A Library outage (`library_client.LIBRARY_READ_ERRORS`) renders the
+    distinct "unavailable" page (CQ·180, E23) rather than an empty queue;
+    any other exception is a bug and is left to propagate to `server.py`'s
+    own static-fallback catch."""
     try:
         rows = _fetch_open_prs()
-    except Exception:
-        rows = []
+    except library_client.LIBRARY_READ_ERRORS as exc:
+        _logger.warning("merge_queue_build: pr-state read failed (%s) — "
+                        "the merge queue is unavailable this render", exc)
+        return _unavailable_html()
     if not whole_fleet:
         repos = crew_registry.repos_in_scope(scope)
         rows = [r for r in rows if r["repo"] in repos]

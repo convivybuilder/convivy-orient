@@ -1,0 +1,59 @@
+#!/usr/bin/env python3.11
+"""Generate the P-256 key `kb_commit.py`'s service path signs KB-editor saves
+with (CQ·195, platform/contracts/library-protocol §2.2).
+
+Run once, by a person, as Orient's own account — never by any server code
+path, which is why no module under this tree ever calls what this script
+does. Run it with the interpreter that actually has `cryptography`
+installed: the deploy area's own venv once `bin/install-orient` has staged
+one (`~/.local/deploy/convivy-orient/.venv/bin/python`), or the checkout's
+external venv otherwise, same split `serve.sh` resolves for `server.py`.
+
+Writes the private key PEM to `paths.CONFIG_ROOT / "kb-statement-key.pem"`,
+0600, via `os.O_EXCL` so an existing key is never silently replaced — rotating
+it invalidates every statement the verifier's file has not yet been updated
+to accept. Prints the public half, as the verifier's file wants it: standard
+base64 of the DER SubjectPublicKeyInfo, one line, nothing else on stdout.
+"""
+from __future__ import annotations
+
+import base64
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import paths  # noqa: E402
+
+from cryptography.hazmat.primitives import serialization  # noqa: E402
+from cryptography.hazmat.primitives.asymmetric import ec  # noqa: E402
+
+_KEY_NAME = "kb-statement-key.pem"
+
+
+def main() -> int:
+    key_path = paths.CONFIG_ROOT / _KEY_NAME
+    try:
+        fd = os.open(str(key_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        print(f"{key_path} already exists; refusing to overwrite it", file=sys.stderr)
+        return 1
+
+    private_key = ec.generate_private_key(ec.SECP256R1())
+    pem = private_key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption())
+    with os.fdopen(fd, "wb") as f:
+        f.write(pem)
+
+    public_der = private_key.public_key().public_bytes(
+        encoding=serialization.Encoding.DER,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo)
+    print(base64.b64encode(public_der).decode("ascii"))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

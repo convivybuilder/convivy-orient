@@ -285,7 +285,7 @@ def test_route_registered_in_the_nav_not_full_only_routes():
     assert server.policy_build.live_html is policy_build.live_html
 
 
-def test_the_rendered_page_says_it_is_a_lookup_not_a_directory():
+def test_the_rendered_page_says_it_is_a_lookup_not_a_directory(monkeypatch):
     """The Library has no route to list the policy table — only `resolve` for
     one triple and `upsert` for one row, at every layer. So this page can
     never show "everything denied anywhere", and a reader who assumed it did
@@ -302,6 +302,8 @@ def test_the_rendered_page_says_it_is_a_lookup_not_a_directory():
     still passed: the copy is a definition-of-done bullet with no test behind
     it, which is how a prose pass silently turns an honest page into a
     misleading one."""
+    monkeypatch.setattr(policy_build.roster_build, "load_roster",
+                        lambda: {"projects": [], "autonomous": []})
     html = policy_build.live_html({})
     assert "no route to list every override" in html
     assert "ONE agent/crew/model combination" in html

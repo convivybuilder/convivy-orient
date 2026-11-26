@@ -25,54 +25,112 @@ Library call of its own.
 
 **Secondary: "Delivery activity"** — commits, merged PRs, code-health and
 decision throughput, total + by product/bucket, over a 7/30/90-day window.
-Reads the rollup that agent-platform `velocity-report` writes to
-~/Convivy/agent-runs/velocity/velocity.json. The approved spec (dashboards
-epic issue_01M2F3Q1B8J9E0WC5J1F1CMWA1) makes merged PRs a delivery-activity
-signal rather than this page's pace-toward-the-bead headline, so its
-composite score is labeled "Delivery index" here, not "velocity".
+Reads the newest `velocity-report` memory the Bosun's agent-platform
+`velocity-report` job records in the Archives (CQ-183, same bytes as the
+agent-runs/velocity/velocity.json file it replaced). The approved spec
+(dashboards epic issue_01M2F3Q1B8J9E0WC5J1F1CMWA1) makes merged PRs a
+delivery-activity signal rather than this page's pace-toward-the-bead
+headline, so its composite score is labeled "Delivery index" here, not
+"velocity".
+
+**Weekly delivery-index history** is many memories, one `velocity-history-
+record` per COMPLETED week, each recorded once and never changed — the
+Archives deliberately omit the current, still-changing week. `_load_history`
+caches each week's parsed blob in `_history_blob_cache`, keyed on signal id,
+so a render fetches a blob only for a week it has not already seen; the
+current week's row is derived instead from the velocity-report snapshot's
+own in-progress `index_window` (`_current_week_row`), matching `_history_
+point` in agent-platform's bin/velocity-report.
 
 Emits a self-contained site/velocity.html. Full-tier only (server.py
 FULL_ONLY)."""
 from __future__ import annotations
 
+import datetime as dt
 import json
 from html import escape
-from pathlib import Path
 
 import design_system as ds
+import library_client
 import orient_time
 import waypoints
 from paths import STATE_ROOT
 
 OUT = STATE_ROOT / "site"
-DATA_PATH = Path.home() / "Convivy" / "agent-runs" / "velocity" / "velocity.json"
-HISTORY_PATH = Path.home() / "Convivy" / "agent-runs" / "velocity" / "velocity-history.jsonl"
+
+MEMORY_KIND = "velocity-report"
+HISTORY_KIND = "velocity-history-record"
+
+# One parsed record per signal id. A completed week's own memory never
+# changes once recorded (the module docstring), so this is never invalidated
+# — only grown — and a later render fetches a blob only for an id not
+# already in it.
+_history_blob_cache: dict[str, dict] = {}
 
 
 def _load_history() -> list[dict]:
-    """The weekly delivery-index trend points (oldest→newest), or [] if none yet."""
-    if not HISTORY_PATH.exists():
-        return []
+    """Every completed week's `velocity-history-record` memory, in no
+    particular order; the caller sorts by `week`. Raises on a Library failure,
+    like every other read in `library_client`."""
+    sigs = library_client.list_signals(kind=[HISTORY_KIND], product="platform")
     rows = []
-    for ln in HISTORY_PATH.read_text().splitlines():
-        ln = ln.strip()
-        if ln:
-            try:
-                rows.append(json.loads(ln))
-            except json.JSONDecodeError:
-                pass
-    rows.sort(key=lambda r: r.get("week", ""))
+    for sig in sigs:
+        if sig.id not in _history_blob_cache:
+            blob = library_client.get_signal_blob(sig.id)
+            if blob:
+                _history_blob_cache[sig.id] = json.loads(blob)
+        record = _history_blob_cache.get(sig.id)
+        if record is not None:
+            rows.append(record)
     return rows
 
 
+def _current_week_row(data: dict) -> dict | None:
+    """The current, still-in-progress week's delivery-index row, derived from
+    the velocity-report snapshot's own `index_window` rather than read from
+    the Archives — the Archives omit that week, deliberately (the module
+    docstring), while the snapshot still carries a draft row for it, and the
+    chart's current-week dot and "vs last week" delta need one.
+
+    `None` when `data` is the empty default `load()` returns with no
+    snapshot recorded (`generated_at` is the proxy: the default sets it to
+    `""`, every real snapshot sets it) — "when no snapshot exists, the
+    history is the completed weeks alone." Matches `_history_point` in
+    agent-platform's bin/velocity-report."""
+    if not data.get("generated_at"):
+        return None
+    window = data["windows"][str(data["index_window"])]
+    # The publisher keys its week on the UTC date, while `generated_at` is its
+    # naive local time, so convert exactly as it does for `produced_at`.
+    gen_date = (dt.datetime.fromisoformat(data["generated_at"])
+                .astimezone(dt.timezone.utc).date())
+    monday = gen_date - dt.timedelta(days=gen_date.weekday())
+    total = window["total"]
+    return {
+        "week": monday.isoformat(),
+        "date": gen_date.isoformat(),
+        "total": total.get("velocity_index", {}).get("score"),
+        "buckets": {b: m.get("velocity_index", {}).get("score")
+                   for b, m in window["buckets"].items()},
+        "pr_stale": bool(total.get("pr_stale")),
+    }
+
+
 def load() -> dict:
-    data = {"windows": {}, "bucket_order": [], "notes": [], "generated_at": ""}
-    if DATA_PATH.exists():
-        try:
-            data = json.loads(DATA_PATH.read_text())
-        except json.JSONDecodeError:
-            pass
-    data["history"] = _load_history()
+    """The newest `velocity-report` memory, or the same empty default as a
+    report that has never run, plus the weekly history (`_load_history`,
+    `_current_week_row`). Raises on a Library failure
+    (`library_client.LIBRARY_READ_ERRORS`), as every other read in
+    `library_client` does — `live_html` is where that becomes the
+    "unavailable" page rather than this shape."""
+    data = library_client.latest_platform_report(MEMORY_KIND)
+    if data is None:
+        data = {"windows": {}, "bucket_order": [], "notes": [], "generated_at": ""}
+    rows = {r["week"]: r for r in _load_history()}
+    current = _current_week_row(data)
+    if current is not None:
+        rows[current["week"]] = current
+    data["history"] = sorted(rows.values(), key=lambda r: r.get("week", ""))
     return data
 
 
@@ -699,15 +757,43 @@ def render(data: dict, scope: frozenset[str], whole_fleet: bool) -> str:
 
 
 def live_html(scope: frozenset[str], whole_fleet: bool) -> str:
-    """Render /velocity at request time (ARCH-182): one read of velocity.json for
-    the delivery panel, plus a live Library read for waypoint pace
-    (`waypoints.course_progress()`, one `get_course` per live Course). The
-    `velocity-report` job stays the producer of velocity.json; main() still
-    writes the static file as a fallback.
+    """Render /velocity at request time (ARCH-182): one read of the newest
+    velocity-report memory for the delivery panel, plus a live Library read
+    for waypoint pace (`waypoints.course_progress()`, one `get_course` per
+    live Course). The `velocity-report` job stays the producer of that
+    memory; main() still writes the static file as a fallback.
 
     `scope`/`whole_fleet`: E19·3, issue_01M35K5EAZD85FBYXEBQVRKVZV — see
-    `render`'s docstring for what each gates."""
-    return render(load(), scope, whole_fleet)
+    `render`'s docstring for what each gates.
+
+    A Library outage reading the delivery-panel data
+    (`library_client.LIBRARY_READ_ERRORS`) renders the distinct
+    "unavailable" page rather than the empty state, which would read as the
+    report never having run; any other exception is a bug and is left to
+    propagate to `server.py`'s own static-fallback catch. A Library outage
+    reading waypoint pace alone is handled separately, locally, inside
+    `_waypoints_section`, and degrades only that section of the page.
+
+    A scoped viewer sees only waypoint pace, so no report is read for one and
+    an outage of the report cannot take down their page."""
+    if not whole_fleet:
+        return render({}, scope, whole_fleet)
+    try:
+        data = load()
+    except library_client.LIBRARY_READ_ERRORS:
+        return _unavailable_html()
+    return render(data, scope, whole_fleet)
+
+
+def _unavailable_html() -> str:
+    """/velocity's own "unavailable" render (E23): a Library outage reading
+    the delivery-panel data must read distinctly from "no velocity-report
+    data yet" — see `live_html`."""
+    body = ('<div class="page-head"><h1>Engineering velocity</h1></div>'
+           + ds.error_state("Engineering velocity is unavailable — the Library could not be reached."))
+    return ds.page_shell(title="engineering velocity",
+                         nav_html=ds.nav_component("/velocity", "full"),
+                         body=body, extra_css=_PAGE_CSS)
 
 
 def main() -> None:
