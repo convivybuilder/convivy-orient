@@ -11,10 +11,11 @@ Builder's website is [convivybuilder.org](https://convivybuilder.org). It carrie
 
 ## This deployment
 
-Convivy runs Orient as its private team site at https://team.convivy.com,
-behind Cloudflare Access, on a Mac Studio. The rest of this README describes
-that deployment. (Substrate decision: ARCH-056, part of the KB-consolidation
-initiative.)
+Convivy runs Orient as its private team site, behind Cloudflare Access, on a
+Mac Studio. The rest of this README describes that deployment. (Substrate
+decision: ARCH-056, part of the KB-consolidation initiative.) This
+deployment's own name and address live in `site.json`, not in this file —
+see `site.json` under Pieces below.
 
 ## Pieces
 
@@ -36,6 +37,10 @@ initiative.)
   request — add someone and it takes effect without a restart. It is gitignored,
   like `jwt.json` and `roles.json`; start each from its committed `.example`
   template.
+- **`site.json`** — `{"name": "...", "address": "..."}`, this install's own
+  name and address, read per request by `site_config.py` and shown in page
+  eyebrows, footers and a few in-box messages. Gitignored, like `concierge.json`;
+  absent, both fall back to the neutral default (name "Orient", no address).
 - **`serve.sh`** — launchd entrypoint (`com.convivy.orient`): rebuilds both
   bundles + the dashboard, then runs `server.py`.
 - **`dashboard_build.py`** — the agent **cost & quality dashboard** (ARCH-109).
@@ -80,7 +85,7 @@ initiative.)
 ## Access path
 
 ```
-browser → team.convivy.com (Cloudflare Access: Google SSO + email allowlist)
+browser → your install's address (Cloudflare Access: Google SSO + email allowlist)
         → Cloudflare Tunnel `convivy-team` (launchd com.convivy.cloudflared)
         → 127.0.0.1:8099 (server.py) → per-tier bundle
 ```

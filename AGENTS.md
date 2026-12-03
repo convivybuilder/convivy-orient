@@ -1,6 +1,6 @@
 # convivy-orient — agent orientation
 
-This repo builds and serves **team.convivy.com**, the private team orientation
+This repo builds and serves the team site, the private team orientation
 site: a read-only browse view of the Convivy knowledge base plus three
 full-tier-only dashboards (`/dashboard` cost+quality, `/health` code health,
 `/kb` retrieval quality). It is generated Python + self-contained HTML/JS,

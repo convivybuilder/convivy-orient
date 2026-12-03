@@ -32,7 +32,13 @@ Four quarters shipped here, all buildable without a Library change:
 - **Cost**: reuses `chart_house_build`'s rollup and alias lookup directly
   (`_cost_rollup`/`_cost_for`/`_cost_aliases`) rather than recomputing —
   one source of truth for "what a project's runs cost", read through two
-  lenses.
+  lenses. Every black-box crew's own run is stripped out of that rollup
+  before any per-crew lookup (`_without_black_box`) and summed instead into
+  one "Black-box crews" total (`_black_box_cost`), shown only to a
+  whole-fleet viewer — the operator's 2026-11-27 ruling that a black-box
+  crew's spend (`private: true`, or the newer `reporting: "black-box"` a
+  unit that cannot be `private` still carries) is tracked as one group,
+  never its own row, on a page that lists several crews side by side.
 - **Refusals**: `library_client.list_lease_refusals()` (new), the fourth
   item of the epic's original spec and the one it said had to be asked of
   the Library first. It was: `GET /lease-refusals` shipped 2026-08-22 and
@@ -149,6 +155,7 @@ import library_client
 import orient_time
 import project_build
 import roster_build
+import site_config
 from paths import STATE_ROOT
 
 OUT = STATE_ROOT / "site"
@@ -860,7 +867,8 @@ _CREW_COLUMNS = ("name", "last_activity", "in_flight", "roster", "work",
 def _row(slug: str, label: str, agents: int, work: dict | None,
          leases: dict | None, cost: dict | None, refusals: int = 0, *,
          in_flight: int = 0, last_activity: dt.datetime | None = None,
-         now: dt.datetime | None = None, sessions_working: int = 0) -> str:
+         now: dt.datetime | None = None, sessions_working: int = 0,
+         black_box: bool = False) -> str:
     active = work["active"] if work else 0
     in_review = work["in_review"] if work else 0
     work_cell = f"{active} active" + (f" · {in_review} in review" if in_review else "") \
@@ -884,6 +892,11 @@ def _row(slug: str, label: str, agents: int, work: dict | None,
     cost_usd = cost["cost_usd"] if cost else 0.0
     cost_cell = f"${cost['cost_usd']:,.2f} · {cost['runs']} run{'s' if cost['runs'] != 1 else ''}" \
         if cost else "—"
+    if black_box:
+        # A black-box crew's runs are summed into the one group total below
+        # the table (CQ·213), so its own cell says where they went rather than
+        # reading "—" as if it never ran.
+        cost_cell = "in the black-box total"
     href = f"/projects/{slug}" if slug in project_build.known_projects() else None
     name_html = (f'<a href="{escape(href, quote=True)}">{escape(label)}</a>'
                 if href else escape(label))
@@ -968,13 +981,18 @@ def _dispatching_crew_label(slug: str | None, roster: dict, *, whole_fleet: bool
     return f"dispatched by {slug}" if whole_fleet else "dispatched by another crew"
 
 
-def _run_row_html(rv: dict) -> str:
+def _run_row_html(rv: dict, *, black_box: bool = False) -> str:
+    """`black_box`: the row belongs to a black-box crew, whose spending shows
+    only inside the one group total (the operator, 2026-11-27, CQ·214), so
+    its cost cell says where the figure went, matching `_row`'s cell."""
     started = orient_time.fmt(rv["started_at"], assume_utc=True) if rv["started_at"] else "—"
     if rv["in_flight"]:
         dur = f"running ({_fmt_duration(rv['duration_s'])} so far)"
     else:
         dur = _fmt_duration(rv["duration_s"])
-    if rv["in_flight"] and not rv["cost_known"]:
+    if black_box:
+        cost = "in the black-box total"
+    elif rv["in_flight"] and not rv["cost_known"]:
         cost = "in progress"
     elif not rv["cost_known"]:
         cost = "cost not recorded"
@@ -1010,7 +1028,7 @@ def _run_columns_head_html() -> str:
 
 
 def _runs_panel_html(slug: str, runs: list[dict], since: dt.date, until: dt.date,
-                     roster: dict, *, whole_fleet: bool) -> str:
+                     roster: dict, *, whole_fleet: bool, black_box: bool = False) -> str:
     """The crew panel's expand-into-run-detail (issue_01M15C5W1GFGC81CW7YNCB0CP9):
     a native <details> — no JS needed — grouped by the crew that DISPATCHED
     each run (`rv["crew"]`, a finished record's own `crew` field; `None` for
@@ -1030,7 +1048,7 @@ def _runs_panel_html(slug: str, runs: list[dict], since: dt.date, until: dt.date
     groups_html = "".join(
         f'<div class="cr-run-session">'
         f'<div class="cr-run-session-line">{escape(_dispatching_crew_label(key, roster, whole_fleet=whole_fleet))}</div>'
-        + "".join(_run_row_html(rv) for rv in grouped[key])
+        + "".join(_run_row_html(rv, black_box=black_box) for rv in grouped[key])
         + '</div>'
         for key in order)
     more = len(runs) - len(shown)
@@ -1280,6 +1298,9 @@ def live_html(scope: frozenset[str], whole_fleet: bool) -> str:
     lease_counts = _leases_by_crew(lease_result.leases, items, policy=lease_result.policy)
     refusal_counts = _refusals_by_crew(refusals)
     cost = ch._cost_rollup()
+    black_box = ch._black_box_cost(cost) if whole_fleet else None
+    cost = ch._without_black_box(cost)
+    black_box_keys = ch._black_box_cost_keys()
 
     now = orient_time.now()
     runs_since, runs_until, _ = resolve_window(None)
@@ -1323,12 +1344,13 @@ def live_html(scope: frozenset[str], whole_fleet: bool) -> str:
         + _row(slug, info["label"], info["agents"], work.get(slug),
               lease_counts.get(slug), ch._cost_for(slug, cost),
               refusal_counts.get(slug, 0),
+              black_box=slug in black_box_keys,
               in_flight=len(live_runs_by_crew.get(slug, [])),
               last_activity=last_activity.get(slug), now=now,
               sessions_working=sum(1 for x in live_sessions_by_repo.get(slug, [])
                                    if _is_working(x)))
         + (_runs_panel_html(slug, runs_by_crew.get(slug, []), runs_since, runs_until, roster,
-                            whole_fleet=whole_fleet)
+                            whole_fleet=whole_fleet, black_box=slug in black_box_keys)
            if not history_unavailable else "")
         + '</div>'
         for slug, info in sorted(roster.items(), key=lambda kv: _default_sort_key(kv[0])))
@@ -1342,9 +1364,18 @@ def live_html(scope: frozenset[str], whole_fleet: bool) -> str:
     # for.
     collisions = "".join(_collision(r) for r in refusals)
 
+    black_box_html = ""
+    if black_box:
+        n = black_box["runs"]
+        black_box_html = (
+            f'<p class="cr-sub"><strong>Black-box crews</strong> &mdash; '
+            f'${black_box["cost_usd"]:,.2f} &middot; {n} run{"s" if n != 1 else ""} '
+            f'in the last {ch.WINDOW_DAYS} days, tracked as one group rather than a row '
+            f'of their own.</p>')
+
     body = f'''<div class="cr">
   <header class="cr-head">
-    <div class="eyebrow-line"><span class="dot"></span>team.convivy.com / crews</div>
+    <div class="eyebrow-line"><span class="dot"></span>{escape(site_config.address_or_name())} / crews</div>
     <h1>Crews</h1>
     <p class="lede">Every crew at once: roster size, active work, held leases —
     alive, near expiry (with time left) or dead, a dead lease being a different
@@ -1360,6 +1391,7 @@ def live_html(scope: frozenset[str], whole_fleet: bool) -> str:
       {_crew_table_head_html()}
       {rows or ds.empty_state("No crews discovered.")}
     </div>
+    {black_box_html}
     {history_banner}
     <h2 class="cr-h2">Collisions <span class="cr-h2-note">all time</span></h2>
     <p class="cr-sub">Every time the lease fence refused one crew because
@@ -1471,7 +1503,9 @@ def runs_html(query: dict | None, scope: frozenset[str], whole_fleet: bool) -> s
                    if not (r.run_id and r.run_id in finished_ids)],
                 key=lambda v: v["started_at"] or dt.datetime.min, reverse=True)
             shown = runs[:RUNS_PAGE_LIMIT]
-            rows_html = "".join(_run_row_html(rv) for rv in shown) or ds.empty_state(
+            black_box = product in ch._black_box_cost_keys()
+            rows_html = "".join(_run_row_html(rv, black_box=black_box)
+                                for rv in shown) or ds.empty_state(
                 f"No runs for {escape(roster[product]['label'])} in this window.")
             more = len(runs) - len(shown)
             more_note = f" (showing the most recent {RUNS_PAGE_LIMIT})" if more > 0 else ""
@@ -1484,7 +1518,7 @@ def runs_html(query: dict | None, scope: frozenset[str], whole_fleet: bool) -> s
 
     body = f'''<div class="cr">
   <header class="cr-head">
-    <div class="eyebrow-line"><span class="dot"></span>team.convivy.com / crews / runs</div>
+    <div class="eyebrow-line"><span class="dot"></span>{escape(site_config.address_or_name())} / crews / runs</div>
     <h1>Crew runs</h1>
     <p class="lede">One crew's dispatched runs over a time window you choose — the
     same list each crew's panel on <a href="/crews">Crews</a> shows a recent slice

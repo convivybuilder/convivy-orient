@@ -53,6 +53,16 @@ def _resolution(*, explicit=None, connectors=None, builtins=None,
         default=default, version=version)
 
 
+@pytest.fixture(autouse=True)
+def no_read_dirs(monkeypatch):
+    """Every test completing a full triple now also renders the extra
+    read-dir grants section, which calls `library_client.list_read_dirs`.
+    Stubbed to an empty list by default — the handful of tests about that
+    section replace this with their own fake."""
+    monkeypatch.setattr(policy_build.library_client, "list_read_dirs",
+                        lambda *, agent, crew: [])
+
+
 @pytest.fixture
 def no_roster(monkeypatch):
     """Most tests here don't care what the datalist suggestions are; stub
@@ -572,3 +582,251 @@ def test_the_script_sends_the_looked_up_crew_when_not_ticked():
     body = _run_write_js(all_checked=False)
     assert body["crew"] == "alpha"
     assert "all_public_crews" not in body
+
+
+# --- extra read-dir grants (CQ·211, issue_01M8CHG5M26XAYPH4B1828B537) -------
+
+
+def _grant(path, crew="alpha", agent="scout", created_by="operator@example.com"):
+    return library_client.ExtraReadDir(agent=agent, crew=crew, path=path,
+                                       created_by=created_by, created_at=None)
+
+
+def test_the_page_lists_each_grant_narrowed_by_agent_and_crew(monkeypatch, no_roster):
+    seen = {}
+
+    def fake_list(*, agent, crew):
+        seen["agent"], seen["crew"] = agent, crew
+        return [_grant("/srv/name/archive-a"), _grant("/srv/name/archive-b")]
+
+    monkeypatch.setattr(policy_build.library_client, "resolve_policy",
+                        lambda agent, crew, model: _resolution())
+    monkeypatch.setattr(policy_build.library_client, "list_read_dirs", fake_list)
+    html = policy_build.live_html({"agent": "scout", "crew": "alpha", "model": "claude-sonnet-5"},
+                                  can_write_policy=True)
+    assert seen == {"agent": "scout", "crew": "alpha"}
+    assert "/srv/name/archive-a" in html
+    assert "/srv/name/archive-b" in html
+    assert "granted by operator@example.com" in html
+
+
+def test_no_grants_shows_an_empty_state_not_a_blank_section(monkeypatch, no_roster):
+    monkeypatch.setattr(policy_build.library_client, "resolve_policy",
+                        lambda agent, crew, model: _resolution())
+    html = policy_build.live_html({"agent": "scout", "crew": "alpha", "model": "claude-sonnet-5"},
+                                  can_write_policy=True)
+    assert "No extra read directories granted" in html
+
+
+def test_a_viewer_who_may_not_write_gets_no_grants_and_no_library_read(monkeypatch, no_roster):
+    """The grants are data, not an affordance: the Library restricts `GET
+    /policy/read-dirs` to the write gate because the rows name every agent
+    granted a filesystem read. A CSS-hidden section would still carry each
+    path and granter in the page source, so it is left out entirely."""
+    def fake_list(*, agent, crew):
+        raise AssertionError("must not read grants for a viewer who may not write policy")
+
+    monkeypatch.setattr(policy_build.library_client, "resolve_policy",
+                        lambda agent, crew, model: _resolution())
+    monkeypatch.setattr(policy_build.library_client, "list_read_dirs", fake_list)
+    html = policy_build.live_html({"agent": "scout", "crew": "alpha", "model": "claude-sonnet-5"})
+    assert 'id="polReadDirs"' not in html
+    assert "Extra read directories" not in html
+
+
+def test_a_path_holding_markup_is_escaped(monkeypatch, no_roster):
+    monkeypatch.setattr(policy_build.library_client, "resolve_policy",
+                        lambda agent, crew, model: _resolution())
+    monkeypatch.setattr(policy_build.library_client, "list_read_dirs",
+                        lambda *, agent, crew: [_grant("/srv/name/<script>x</script>")])
+    html = policy_build.live_html({"agent": "scout", "crew": "alpha", "model": "claude-sonnet-5"},
+                                  can_write_policy=True)
+    assert "<script>x</script>" not in html
+    assert "&lt;script&gt;" in html
+
+
+def test_the_add_and_remove_controls_carry_the_cosmetic_write_token(monkeypatch, no_roster):
+    """For a viewer who may write, the section still carries the same
+    placeholder `_write_form_html` does, which server.py substitutes from the
+    viewer's role. The real wall is `policy_api.py`'s own gate."""
+    monkeypatch.setattr(policy_build.library_client, "resolve_policy",
+                        lambda agent, crew, model: _resolution())
+    monkeypatch.setattr(policy_build.library_client, "list_read_dirs",
+                        lambda *, agent, crew: [_grant("/srv/name/archive")])
+    html = policy_build.live_html({"agent": "scout", "crew": "alpha", "model": "claude-sonnet-5"},
+                                  can_write_policy=True)
+    assert 'data-can-policy-write="__CAN_POLICY_WRITE__"' in html
+    assert 'id="polReadDirAddBtn"' in html
+    assert 'class="pol-rd-remove"' in html
+
+
+def test_grant_data_attributes_carry_the_agent_and_crew_not_the_model(monkeypatch, no_roster):
+    monkeypatch.setattr(policy_build.library_client, "resolve_policy",
+                        lambda agent, crew, model: _resolution())
+    monkeypatch.setattr(policy_build.library_client, "list_read_dirs",
+                        lambda *, agent, crew: [])
+    html = policy_build.live_html({"agent": "scout", "crew": "alpha", "model": "claude-sonnet-5"},
+                                  can_write_policy=True)
+    assert 'id="polReadDirs"' in html
+    start = html.index('id="polReadDirs"')
+    section = html[start:html.index("</section>", start)]
+    assert 'data-agent="scout"' in section
+    assert 'data-crew="alpha"' in section
+
+
+def _run_read_dirs_js(method):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not available to exercise the policy page JS")
+    stub = """
+const calls = [];
+function el(extra) { return Object.assign({ dataset: {}, value: "", hidden: true,
+  className: "", textContent: "", disabled: false, _h: null,
+  addEventListener(ev, h) { this._h = h; } }, extra); }
+const btn = el({ dataset: { path: "/srv/name/archive" } });
+const els = {
+  polReadDirs: el({ dataset: { canPolicyWrite: "true", agent: "scout", crew: "alpha" } }),
+  polReadDirsList: el({ addEventListener(ev, h) { this._h = h; } }),
+  polReadDirPath: el({ value: "/srv/name/new-archive" }),
+  polReadDirAddBtn: el({}),
+  polReadDirNote: el({}),
+};
+global.document = { getElementById(id) { return els[id] || null; } };
+global.window = { location: { reload() {} } };
+global.fetch = function(url, opts) {
+  calls.push({ method: opts.method, body: JSON.parse(opts.body) });
+  return Promise.resolve({ ok: true, json: () => Promise.resolve({}) });
+};
+"""
+    if method == "PUT":
+        driver = """
+els.polReadDirAddBtn._h();
+setTimeout(() => console.log(JSON.stringify(calls[0])), 0);
+"""
+    else:
+        driver = """
+els.polReadDirsList._h({ target: { closest(sel) { return btn; } } });
+setTimeout(() => console.log(JSON.stringify(calls[0])), 0);
+"""
+    full = f"'use strict';\n{stub}\n{policy_build._READ_DIRS_JS}\n{driver}"
+    r = subprocess.run([node, "-e", full], capture_output=True, text=True, timeout=10)
+    assert r.returncode == 0, r.stderr
+    return json.loads(r.stdout.strip().splitlines()[-1])
+
+
+def test_the_script_grants_a_new_path_with_put():
+    call = _run_read_dirs_js("PUT")
+    assert call["method"] == "PUT"
+    assert call["body"] == {"agent": "scout", "crew": "alpha", "path": "/srv/name/new-archive"}
+
+
+def test_the_script_removes_a_row_with_delete():
+    call = _run_read_dirs_js("DELETE")
+    assert call["method"] == "DELETE"
+    assert call["body"] == {"agent": "scout", "crew": "alpha", "path": "/srv/name/archive"}
+
+
+# --- a private crew's agent can be granted read dirs (CQ·217) -----------------
+
+
+@pytest.fixture
+def private_crew_registry(tmp_path, monkeypatch):
+    """`alpha` is public; `privcrew` is an active private crew; `retired` is a
+    private crew that is no longer active."""
+    reg = tmp_path / "projects.json"
+    reg.write_text(json.dumps({
+        "alpha": {"crew": "alpha", "lifecycle": "active"},
+        "privcrew": {"crew": "privcrew", "private": True, "lifecycle": "active"},
+        "retired": {"crew": "retired", "private": True, "lifecycle": "archived"},
+    }))
+    monkeypatch.setenv("PROJECTS_JSON", str(reg))
+
+
+def _crew_datalist(html):
+    start = html.index('<datalist id="polCrews">')
+    return html[start:html.index("</datalist>", start)]
+
+
+def test_private_crews_lists_only_active_private_crews(private_crew_registry):
+    assert crew_registry.private_crews() == ["privcrew"]
+    assert "privcrew" not in crew_registry.public_crews()
+
+
+def test_a_whole_fleet_policy_writer_is_offered_private_crews(no_roster, private_crew_registry):
+    html = policy_build.live_html({}, frozenset(), True, can_write_policy=True)
+    crews = _crew_datalist(html)
+    assert 'value="privcrew"' in crews
+    assert 'value="alpha"' in crews
+    assert 'value="retired"' not in crews
+
+
+def test_a_viewer_who_may_not_write_is_never_offered_a_private_crew(no_roster,
+                                                                      private_crew_registry):
+    html = policy_build.live_html({}, frozenset(), True, can_write_policy=False)
+    assert 'value="privcrew"' not in _crew_datalist(html)
+    assert "privcrew" not in html
+
+
+def test_a_scoped_policy_writer_is_never_offered_a_private_crew(no_roster,
+                                                                 private_crew_registry):
+    html = policy_build.live_html({}, frozenset({"alpha"}), False, can_write_policy=True)
+    assert "privcrew" not in html
+
+
+def test_the_every_public_crew_box_still_names_public_crews_only(monkeypatch, no_roster,
+                                                                 private_crew_registry):
+    monkeypatch.setattr(policy_build.library_client, "resolve_policy",
+                        lambda agent, crew, model: _resolution())
+    html = policy_build.live_html(
+        {"agent": "scout", "crew": "alpha", "model": "claude-sonnet-5"},
+        frozenset(), True, can_write_policy=True)
+    start = html.index('<datalist id="polCrews">')
+    assert "privcrew" not in html[:start] + html[html.index("</datalist>", start):]
+
+
+def test_a_writer_sees_read_dir_grants_with_no_model(monkeypatch, no_roster,
+                                                      private_crew_registry):
+    """The operator typed an agent and a private crew, left the model empty,
+    and was shown only "enter a model" (2026-11-27). A grant is keyed on
+    (agent, crew) alone, so the section renders; the deny-list does not."""
+    seen = {}
+
+    def fake_list(*, agent, crew):
+        seen["agent"], seen["crew"] = agent, crew
+        return [_grant("/srv/name/archive")]
+
+    def must_not_resolve(*a, **k):
+        raise AssertionError("no model, so no deny-list resolution")
+
+    monkeypatch.setattr(policy_build.library_client, "list_read_dirs", fake_list)
+    monkeypatch.setattr(policy_build.library_client, "resolve_policy", must_not_resolve)
+    html = policy_build.live_html({"agent": "captioner", "crew": "privcrew", "model": ""},
+                                  frozenset(), True, can_write_policy=True)
+    assert seen == {"agent": "captioner", "crew": "privcrew"}
+    assert 'id="polReadDirs"' in html
+    assert 'data-crew="privcrew"' in html
+    assert "/srv/name/archive" in html
+    assert "Add a model" in html
+
+
+def test_a_non_writer_with_no_model_gets_no_grants_and_no_library_read(monkeypatch, no_roster):
+    def must_not_be_called(*a, **k):
+        raise AssertionError("a non-writer must not reach the Library")
+
+    monkeypatch.setattr(policy_build.library_client, "list_read_dirs", must_not_be_called)
+    monkeypatch.setattr(policy_build.library_client, "resolve_policy", must_not_be_called)
+    html = policy_build.live_html({"agent": "scout", "crew": "alpha", "model": ""})
+    assert 'id="polReadDirs"' not in html
+    assert "Enter an agent, crew and model" in html
+
+
+def test_a_scoped_writer_with_no_model_cannot_reach_an_out_of_scope_crew(
+        monkeypatch, no_roster, two_project_registry):
+    def must_not_be_called(*a, **k):
+        raise AssertionError("an out-of-scope crew must not reach the Library")
+
+    monkeypatch.setattr(policy_build.library_client, "list_read_dirs", must_not_be_called)
+    html = policy_build.live_html({"agent": "scout", "crew": "deck", "model": ""},
+                                  two_project_registry, False, can_write_policy=True)
+    assert 'id="polReadDirs"' not in html
+    assert "in your projects" in html

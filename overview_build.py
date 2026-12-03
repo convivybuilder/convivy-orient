@@ -35,6 +35,7 @@ import library_client
 import model_comparison_build
 import orient_time
 import security_build
+import site_config
 import tech_debt_build
 import warrant_build
 from models import utcnow
@@ -412,7 +413,7 @@ def _build_body(scope: frozenset[str] = frozenset(), whole_fleet: bool = True) -
 </header>
 {"".join(group_blocks)}
 <div class="home-foot">
-  <span>Convivy substrate · team.convivy.com</span>
+  <span>{escape(site_config.footer_substrate())}</span>
   <span class="mono">All dashboards</span>
 </div>"""
 

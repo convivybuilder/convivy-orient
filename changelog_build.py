@@ -30,6 +30,7 @@ import design_system as ds
 import library_client
 from url_safety import safe_http_url
 import orient_time
+import site_config
 from paths import STATE_ROOT
 
 SITE = STATE_ROOT / "site"
@@ -132,7 +133,7 @@ def _page(*, cards_html: str, chips_html: str, empty_msg: str,
             f'written on merge and kept as a memory object in our store.')
     body = f'''<div class="chglog">
   <header class="chglog-head">
-    <div class="eyebrow-line"><span class="dot"></span>team.convivy.com / engineering / changelog</div>
+    <div class="eyebrow-line"><span class="dot"></span>{escape(site_config.address_or_name())} / engineering / changelog</div>
     <h1>Changelog</h1>
     <p class="lede">{lede}</p>
     <div class="chips" id="chips">{chips_html}</div>

@@ -1,4 +1,4 @@
-"""Security tests for server.py — the identity gate for team.convivy.com.
+"""Security tests for server.py — the identity gate for the team site.
 
 The risk these guard: server.py hand-rolls RSA PKCS#1-v1.5 / RS256 JWT
 verification and the tier routing that decides who sees full-team data. A
@@ -22,6 +22,7 @@ from fastapi.testclient import TestClient
 import design_system as ds
 import library_fake
 import server as srv
+import site_config
 # Identity primitives moved to access_identity (WS0.3). They resolve their own
 # module globals (TIERS, JWT_CONFIG, _jwks_cache), so a monkeypatch must target
 # THIS module, not srv — server.py only re-exports the callables its request
@@ -37,7 +38,7 @@ N = 1556183877915553441052677576189890106563021115087296410030431839803772138022
 E = 65537
 D = 76908066621613531901452880075704335965133727354871970679884121731852809524993260223804996529133333601547820038163701879387935180175872111614606526100890423597892697857397753786464021123864356627024440873334204290879191793746513823347918549299669396799967291673342951379218201061802377560252766834083097850113
 
-TEAM = "convivy.cloudflareaccess.com"
+TEAM = "example.cloudflareaccess.com"
 AUD = "test-aud-tag"
 
 
@@ -772,6 +773,12 @@ def live_server(tmp_path, monkeypatch):
     # issue_01M35K5JQ7Z7MHYZGWRSB5F85M) — stubbed to accept and ignore it.
     monkeypatch.setattr(srv.roster_build, "live_html",
                         lambda scope, whole_fleet: "ROSTER-LIVE __WHOAMI__")
+    # /engineering/agents (CQ·158) takes only `can_manage`, computed by
+    # server.py from the viewer's identity before this is called — stubbed
+    # to echo it back so a routing test can tell the two viewers apart.
+    monkeypatch.setattr(srv.agent_model_build, "live_html",
+                        lambda can_manage=False, scope=frozenset():
+                            f"AGENTS-LIVE can_manage={can_manage} __WHOAMI__")
     # issue_01M2KVHTVFF4MAQF94M2SP6TZ0: /crews and /chart-house had no builder
     # at all, so a live-render throw had no fallback to serve and 500'd.
     # /crews now takes the viewer's scope too (E19·4,
@@ -834,6 +841,22 @@ def _get(client, path, email=None):
     headers = {srv.EMAIL_HEADER: email} if email else {}
     r = client.get(path, headers=headers)
     return r.status_code, r.text
+
+
+def test_no_header_403_names_the_configured_address(live_server, tmp_path, monkeypatch):
+    cfgfile = tmp_path / "site.json"
+    cfgfile.write_text(json.dumps({"name": "Acme", "address": "team.example.com"}))
+    monkeypatch.setattr(site_config, "CONFIG", cfgfile)
+    code, text = _get(live_server, "/orientation")
+    assert code == 403
+    assert "reach this via team.example.com" in text
+
+
+def test_no_header_403_falls_back_to_the_access_gateway_wording(live_server, tmp_path, monkeypatch):
+    monkeypatch.setattr(site_config, "CONFIG", tmp_path / "does-not-exist.json")
+    code, text = _get(live_server, "/orientation")
+    assert code == 403
+    assert "reach this through your install's access gateway" in text
 
 
 def test_one_signal_has_a_page_at_its_own_url(live_server, monkeypatch):
@@ -1384,6 +1407,61 @@ def test_roster_page_hidden_from_contractor(live_server):
     assert code == 404
 
 
+def test_agents_page_renders_live_and_substitutes_whoami(live_server):
+    code, body = _get(live_server, "/engineering/agents", email="operator@example.com")
+    assert code == 200 and "AGENTS-LIVE" in body
+    assert "__WHOAMI__" not in body
+
+
+def test_agents_page_passes_can_manage_for_a_global_administrator(
+        live_server, tmp_path, monkeypatch):
+    """`can_manage` needs BOTH halves of the global-administrator gate: the
+    `agent_model` capability (role admin) and a Library-resolved scope
+    covering every registry project — neither this fixture's default empty
+    roles.json nor its default `{"*"}` scope stub satisfies that on its
+    own, so both are set explicitly here."""
+    roles = tmp_path / "roles.json"
+    roles.write_text(json.dumps({"operator@example.com": {"role": "admin"}}))
+    monkeypatch.setattr(srv.authz, "ROLES", roles)
+    monkeypatch.setattr(srv.crew_registry, "units", lambda: {"alpha": {}, "beta": {}})
+    monkeypatch.setattr(
+        srv.library_client, "person_scope", lambda email: frozenset({"alpha", "beta"}))
+    code, body = _get(live_server, "/engineering/agents", email="operator@example.com")
+    assert code == 200
+    assert "can_manage=True" in body
+
+
+def test_agents_page_withholds_can_manage_from_a_member(live_server, tmp_path, monkeypatch):
+    roles = tmp_path / "roles.json"
+    roles.write_text(json.dumps({"operator@example.com": {"role": "member"}}))
+    monkeypatch.setattr(srv.authz, "ROLES", roles)
+    monkeypatch.setattr(srv.crew_registry, "units", lambda: {"alpha": {}, "beta": {}})
+    monkeypatch.setattr(
+        srv.library_client, "person_scope", lambda email: frozenset({"alpha", "beta"}))
+    code, body = _get(live_server, "/engineering/agents", email="operator@example.com")
+    assert code == 200
+    assert "can_manage=False" in body
+
+
+def test_agents_page_withholds_can_manage_from_an_admin_scoped_to_less_than_every_project(
+        live_server, tmp_path, monkeypatch):
+    """The positive control above proves the gate opens; this proves it
+    does not open on the capability alone."""
+    roles = tmp_path / "roles.json"
+    roles.write_text(json.dumps({"operator@example.com": {"role": "admin"}}))
+    monkeypatch.setattr(srv.authz, "ROLES", roles)
+    monkeypatch.setattr(srv.crew_registry, "units", lambda: {"alpha": {}, "beta": {}})
+    monkeypatch.setattr(srv.library_client, "person_scope", lambda email: frozenset({"alpha"}))
+    code, body = _get(live_server, "/engineering/agents", email="operator@example.com")
+    assert code == 200
+    assert "can_manage=False" in body
+
+
+def test_agents_page_hidden_from_contractor(live_server):
+    code, _ = _get(live_server, "/engineering/agents", email="emily@example.com")
+    assert code == 404
+
+
 def test_cost_performance_falls_back_to_static_on_live_error(live_server, monkeypatch):
     # a live-render failure must serve the last static build, never blank the page
     def boom():
@@ -1889,8 +1967,9 @@ def test_policy_page_renders_live_and_passes_query_params_through(live_server, m
     zero-argument call can't carry."""
     seen = {}
 
-    def _live_html(query, scope, whole_fleet):
+    def _live_html(query, scope, whole_fleet, can_write_policy=False):
         seen["query"] = query
+        seen["can_write_policy"] = can_write_policy
         return "POLICY-LIVE __WHOAMI__"
 
     monkeypatch.setattr(srv.policy_build, "live_html", _live_html)
@@ -1900,6 +1979,10 @@ def test_policy_page_renders_live_and_passes_query_params_through(live_server, m
     assert "POLICY-LIVE" in r.text
     assert "__WHOAMI__" not in r.text
     assert seen["query"] == {"agent": "scout", "crew": "alpha", "model": "claude-sonnet-5"}
+    # The write check is computed before rendering and handed to live_html,
+    # which leaves the read-dir grants out entirely for a viewer who may not
+    # write policy.
+    assert isinstance(seen["can_write_policy"], bool)
 
 
 def test_policy_page_404s_for_contractor(live_server):
@@ -1913,7 +1996,7 @@ def test_policy_page_render_failure_is_a_500_with_no_static_fallback(
     one copy of a deny-list this page is built not to hold — and must be
     visibly different (a 500) from a successful render that found nothing
     explicitly denied."""
-    def boom(query, scope, whole_fleet):
+    def boom(query, scope, whole_fleet, can_write_policy=False):
         raise RuntimeError("Library unreachable")
     monkeypatch.setattr(srv.policy_build, "live_html", boom)
     r = live_server.get("/engineering/policy?agent=scout&crew=alpha&model=claude-sonnet-5",
@@ -2737,6 +2820,87 @@ def test_an_issue_page_render_failure_is_a_500_not_a_stale_snapshot(live_server,
 
     monkeypatch.setattr(srv.issue_build, "detail_html", _boom)
     code, _ = _get(live_server, "/engineering/issues/issue_x", "operator@example.com")
+    assert code == 500
+
+
+# --- one review record (CQ·212) ----------------------------------------------
+# A pull request comment carries only the verdict and a link here (the
+# Bosun's E31), reached from GitHub on another machine, so the page is behind
+# Cloudflare Access like every other full-tier page rather than unauthenticated.
+
+_REVIEW_ORIENT = "github:convivy/convivy-orient"
+
+
+def test_a_review_record_in_scope_renders(live_server, monkeypatch):
+    library_fake.patch(monkeypatch)
+    library_fake.seed_person_scope("operator@example.com", frozenset({"alpha"}))
+    library_fake.seed_review_record(
+        id="rev_srv1", repo_identity=_REVIEW_ORIENT, pr=350, role="reviewer",
+        verdict="APPROVE", reviewed_ref="b" * 40, prose="Looks **right**.",
+        findings=[{"file": "x.py", "summary": "off by one"}], product="alpha")
+    code, text = _get(live_server, "/engineering/reviews/rev_srv1", "operator@example.com")
+    assert code == 200, text
+    assert "reviewer" in text and "APPROVE" in text
+    assert "<strong>right</strong>" in text
+    assert "x.py" in text and "off by one" in text
+    assert "__WHOAMI__" not in text
+
+
+def test_a_review_record_outside_scope_and_missing_are_both_404(live_server, monkeypatch):
+    """Identical, byte for byte — the same rule
+    test_an_out_of_scope_issue_is_indistinguishable_from_a_missing_one pins
+    for an issue id, so a guessed record id cannot be confirmed real even
+    though the page itself is withheld."""
+    library_fake.patch(monkeypatch)
+    library_fake.seed_person_scope("operator@example.com", frozenset({"alpha"}))
+    library_fake.seed_review_record(
+        id="rev_srv2", repo_identity=_REVIEW_ORIENT, pr=351, role="reviewer",
+        verdict="APPROVE", reviewed_ref="b" * 40, product="beta")
+    out_of_scope = _get(live_server, "/engineering/reviews/rev_srv2", "operator@example.com")
+    missing = _get(live_server, "/engineering/reviews/rev_nope", "operator@example.com")
+    assert out_of_scope[0] == missing[0] == 404
+    assert out_of_scope[1] == missing[1]
+
+
+def test_a_review_record_library_404_is_the_same_404(live_server, monkeypatch):
+    monkeypatch.setattr(srv.library_client, "get_review_record", lambda record_id: None)
+    code, text = _get(live_server, "/engineering/reviews/rev_404", "operator@example.com")
+    assert code == 404
+    assert text == _get(live_server, "/engineering/reviews/rev_also_missing",
+                        "operator@example.com")[1]
+
+
+def test_a_review_record_404s_for_a_contractor(live_server, monkeypatch):
+    """Full tier only — a contractor gets the plain 404 every full-tier route
+    answers, never the record. The contractor's scope is seeded to whole-fleet
+    so this fails on the tier check alone, not by coincidence through the
+    scope fence `test_a_review_record_outside_scope_and_missing_are_both_404`
+    already covers."""
+    library_fake.patch(monkeypatch)
+    library_fake.seed_person_scope("emily@example.com", frozenset({"*"}))
+    library_fake.seed_review_record(
+        id="rev_srv3", repo_identity=_REVIEW_ORIENT, pr=352, role="reviewer",
+        verdict="APPROVE", reviewed_ref="b" * 40, product="alpha")
+    code, text = _get(live_server, "/engineering/reviews/rev_srv3", "emily@example.com")
+    assert code == 404
+    assert "reviewer" not in text and "APPROVE" not in text
+
+
+def test_a_review_record_requires_identity(live_server):
+    code, _ = _get(live_server, "/engineering/reviews/rev_srv1", email=None)
+    assert code == 403
+
+
+def test_a_review_record_render_failure_is_a_500_not_a_stale_snapshot(live_server, monkeypatch):
+    """No static fallback exists for a per-id page, matching the issue page's
+    own rule — a non-404 Library failure (`library_client.get_review_record`
+    raises rather than swallows one) must not fall back to a stale copy that
+    could show a different record under this id."""
+    def _boom(record_id):
+        raise RuntimeError("Library unavailable")
+
+    monkeypatch.setattr(srv.library_client, "get_review_record", _boom)
+    code, _ = _get(live_server, "/engineering/reviews/rev_boom", "operator@example.com")
     assert code == 500
 
 

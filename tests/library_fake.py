@@ -680,20 +680,38 @@ def fake_signal_acks(signal_ids, *, acting_human: str):
 
 def seed_review_record(*, repo_identity, pr, role, verdict, reviewed_ref,
                        auth="run-verified", auth_reason=None, prose="",
-                       findings=None, run_id=None, created_at=None) -> None:
+                       findings=None, run_id=None, created_at=None,
+                       id=None, product=None) -> None:
     """Register one review record. Seeding order is age order: the last one
-    seeded is the newest, which is the order the real route serves first."""
+    seeded is the newest, which is the order the real route serves first.
+
+    `id` defaults to a generated one; pass it to seed a record
+    `fake_get_review_record` (CQ·212) should find by a caller-known id.
+    `product` is carried only by the single-record route in real life
+    (`library_client.get_review_record`), never by the list route this fake's
+    `fake_list_review_records` also serves — seeded here anyway since nothing
+    stops a test asking for it either way."""
     _REVIEW_RECORDS.append(dict(
-        id=f"rev_{len(_REVIEW_RECORDS)}", repo_identity=repo_identity, pr=pr,
+        id=id or f"rev_{len(_REVIEW_RECORDS)}", repo_identity=repo_identity, pr=pr,
         role=role, verdict=verdict, reviewed_ref=reviewed_ref, auth=auth,
         auth_reason=auth_reason, prose=prose, findings=list(findings or []),
-        run_id=run_id, created_at=created_at, updated_at=created_at))
+        run_id=run_id, created_at=created_at, updated_at=created_at,
+        product=product))
 
 
 def fake_list_review_records(repo_identity: str, pr: int):
     rows = [r for r in reversed(_REVIEW_RECORDS)
             if r["repo_identity"] == repo_identity and r["pr"] == pr]
     return [library_client.ReviewRecord(**r) for r in rows]
+
+
+def fake_get_review_record(record_id: str):
+    """One review record by id, or None — the fake's stand-in for the
+    Library's `GET /review-records/{id}` (CQ·212)."""
+    for r in _REVIEW_RECORDS:
+        if r["id"] == record_id:
+            return library_client.ReviewRecord(**r)
+    return None
 
 
 def seed_profile(*, project: str, variant: str, created_by="agent-platform",
@@ -782,6 +800,7 @@ def patch(monkeypatch) -> None:
     monkeypatch.setattr(library_client, "list_courses", fake_list_courses)
     monkeypatch.setattr(library_client, "get_course", fake_get_course)
     monkeypatch.setattr(library_client, "list_review_records", fake_list_review_records)
+    monkeypatch.setattr(library_client, "get_review_record", fake_get_review_record)
     monkeypatch.setattr(library_client, "person_scope", fake_person_scope)
     monkeypatch.setattr(library_client, "list_profiles", fake_list_profiles)
     monkeypatch.setattr(library_client, "get_resolved_profile", fake_get_resolved_profile)

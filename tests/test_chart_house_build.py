@@ -598,6 +598,117 @@ def test_the_unattributed_total_is_shown_only_to_a_whole_fleet_viewer(monkeypatc
     assert 'id="fn-cost"' in ch.live_html(frozenset({"convivy-deck"}))
 
 
+# --- the black-box group (CQ·213, the operator's 2026-11-27 ruling) --------
+
+
+def test_black_box_cost_sums_every_matching_key(tmp_path, monkeypatch):
+    _registry(tmp_path, monkeypatch, {
+        "kappa": {"display": "Kappa", "private": True, "repos": ["kappa-infra"]},
+    })
+    rollup = {"kappa": {"cost_usd": 1.0, "runs": 1},
+              "kappa-infra": {"cost_usd": 2.0, "runs": 3},
+              "alpha": {"cost_usd": 9.0, "runs": 1}}
+    assert ch._black_box_cost(rollup) == {"cost_usd": 3.0, "runs": 4}
+
+
+def test_black_box_cost_is_none_with_no_matching_runs(tmp_path, monkeypatch):
+    _registry(tmp_path, monkeypatch, {"kappa": {"display": "Kappa", "private": True}})
+    assert ch._black_box_cost({"alpha": {"cost_usd": 1.0, "runs": 1}}) is None
+
+
+def test_without_black_box_strips_every_matching_key(tmp_path, monkeypatch):
+    _registry(tmp_path, monkeypatch, {
+        "kappa": {"display": "Kappa", "private": True, "repos": ["kappa-infra"]},
+    })
+    rollup = {"kappa": {"cost_usd": 1.0, "runs": 1},
+              "kappa-infra": {"cost_usd": 2.0, "runs": 3},
+              "alpha": {"cost_usd": 9.0, "runs": 1}}
+    assert ch._without_black_box(rollup) == {"alpha": {"cost_usd": 9.0, "runs": 1}}
+
+
+def test_black_box_degrades_to_todays_behaviour_on_an_unreadable_registry(tmp_path, monkeypatch):
+    monkeypatch.setenv("PROJECTS_JSON", str(tmp_path / "absent.json"))
+    rollup = {"kappa": {"cost_usd": 1.0, "runs": 1}}
+    assert ch._black_box_cost_keys() == frozenset()
+    assert ch._black_box_cost(rollup) is None
+    assert ch._without_black_box(rollup) == rollup
+
+
+def test_live_html_shows_the_black_box_total_only_to_a_whole_fleet_viewer(tmp_path, monkeypatch):
+    """A `private: true` unit's runs land in the group total and in no row —
+    its name never appears — and a scoped viewer sees neither the total nor
+    its cost."""
+    _registry(tmp_path, monkeypatch, {
+        "kappa": {"display": "Kappa", "private": True},
+        "alpha": {"display": "Alpha"},
+    })
+    course = _course("course_1", "alpha", "Ship it", entries=[_entry("i1", "open")])
+    monkeypatch.setattr(library_client, "list_courses", lambda **k: [course])
+    monkeypatch.setattr(library_client, "get_course", lambda cid: course)
+    monkeypatch.setattr(library_client, "list_finished_runs", lambda since, until=None: [
+        _finished_run("alpha", 5.0), _finished_run("kappa", 7.25)])
+
+    whole_fleet_html = ch.live_html()
+    assert 'id="fn-black-box"' in whole_fleet_html
+    assert "$7.25" in whole_fleet_html
+    assert "Kappa" not in whole_fleet_html
+    assert "$5.00" in whole_fleet_html  # alpha's own row is untouched
+
+    monkeypatch.setattr(ch.crew_registry, "covers_every_project", lambda scope: False)
+    scoped_html = ch.live_html(frozenset({"alpha"}))
+    assert 'id="fn-black-box"' not in scoped_html
+    assert "$7.25" not in scoped_html
+    assert "Kappa" not in scoped_html
+    assert "$5.00" in scoped_html  # alpha's own row is still shown
+
+
+def test_live_html_reporting_black_box_unit_joins_the_same_group(tmp_path, monkeypatch):
+    """A unit that cannot be marked `private` (it would strip connectors it
+    needs) still joins the group through its own `reporting` field."""
+    _registry(tmp_path, monkeypatch, {
+        "ask": {"display": "Ask", "reporting": "black-box"},
+        "alpha": {"display": "Alpha"},
+    })
+    course = _course("course_1", "alpha", "Ship it", entries=[_entry("i1", "open")])
+    monkeypatch.setattr(library_client, "list_courses", lambda **k: [course])
+    monkeypatch.setattr(library_client, "get_course", lambda cid: course)
+    monkeypatch.setattr(library_client, "list_finished_runs", lambda since, until=None: [
+        _finished_run("ask", 4.5)])
+    html = ch.live_html()
+    assert 'id="fn-black-box"' in html
+    assert "$4.50" in html
+    assert "Ask" not in html
+
+
+def test_live_html_reporting_excluded_unknown_or_absent_change_nothing(tmp_path, monkeypatch):
+    _registry(tmp_path, monkeypatch, {
+        "velocity-only": {"display": "Velocity Only", "reporting": "excluded"},
+        "typo": {"display": "Typo", "reporting": "blackbox"},
+        "plain": {"display": "Plain"},
+    })
+    course = _course("course_1", "velocity-only", "Ship it", entries=[_entry("i1", "open")])
+    monkeypatch.setattr(library_client, "list_courses", lambda **k: [course])
+    monkeypatch.setattr(library_client, "get_course", lambda cid: course)
+    monkeypatch.setattr(library_client, "list_finished_runs", lambda since, until=None: [
+        _finished_run("velocity-only", 3.0)])
+    html = ch.live_html()
+    assert "$3.00" in html
+    assert 'id="fn-black-box"' not in html
+
+
+def test_live_html_black_box_degrades_to_todays_behaviour_on_an_unreadable_registry(
+        tmp_path, monkeypatch):
+    monkeypatch.setenv("PROJECTS_JSON", str(tmp_path / "absent.json"))
+    course = _course("course_1", "alpha", "Ship it", entries=[_entry("i1", "open")])
+    monkeypatch.setattr(library_client, "list_courses", lambda **k: [course])
+    monkeypatch.setattr(library_client, "get_course", lambda cid: course)
+    monkeypatch.setattr(library_client, "list_finished_runs", lambda since, until=None: [
+        _finished_run("alpha", 5.0)])
+    html = ch.live_html()
+    assert "$5.00" in html
+    assert 'id="fn-black-box"' not in html
+
+
 def test_live_html_draws_one_track_cell_per_step_with_the_right_maturity_class(monkeypatch):
     """A course whose steps span all four states — the whole point of the
     redesign: a reader tells "executing" from "blocked on the operator" from the

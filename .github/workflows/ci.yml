@@ -1,6 +1,6 @@
 name: ci
 
-# convivy-orient is the identity gate for team.convivy.com — access_identity
+# convivy-orient is the identity gate for the team site — access_identity
 # hand-rolls RS256/JWT verification, server.py does the tier routing. These tests
 # are the regression net for that security boundary + the dashboard data layer.
 # The app runs on FastAPI/uvicorn (requirements.txt, ARCH-348 WS0.4); CI installs
@@ -33,7 +33,7 @@ jobs:
   # cycle to work against, without needing a second job to provide it.
   #
   # And these tests are the regression net for the identity gate on
-  # team.convivy.com (see the header) — hand-rolled RS256/JWT verification and
+  # the team site (see the header) — hand-rolled RS256/JWT verification and
   # tier routing. Gating the whole job would take that suite off every draft
   # push AND report the job "skipped", which GitHub counts as a pass if this
   # ever becomes a required status check. Gating the step keeps the job

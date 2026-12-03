@@ -55,6 +55,11 @@ api-tokens.json*
 # Console-credit billed; read per-request, NEVER exported to the env (ARCH-146).
 concierge.json
 
+# This install's site identity ({"name": ..., "address": ...}), read per
+# request by site_config.py. Gitignored so no fork of this engine carries
+# another install's name and address; absent, a neutral default renders.
+site.json
+
 # Access control, read per request from ORIENT_CONFIG_ROOT: the Cloudflare
 # Access binding (jwt.json), the full-tier list (tiers.json) and per-person
 # roles (roles.json). They were tracked until issue_01M2RVJK4DDNJSGK5Y2AETKB43,

@@ -2084,6 +2084,11 @@ _PROJECTS_SUBNAV = [
     ("/crews/runs", "Past runs"),
     ("/engineering/roster", "Roster"),
     ("/engineering/policy", "Policy"),
+    # Agents (CQ·158, library/specs/operator-model-settings-at-checkout):
+    # every roster agent and the model it runs on, with the set/clear
+    # control for a global administrator — a third "who can do what"
+    # answer beside Roster and Policy.
+    ("/engineering/agents", "Agents"),
 ]
 
 # Archives — the site's record-keeping, grouped by what each page IS: a

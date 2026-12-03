@@ -46,6 +46,7 @@ from fastapi import APIRouter, Request
 
 import kb_commit
 import library_client
+import site_config
 from access_identity import JWT_HEADER, jwt_config, tier_for
 from api_common import (_exception_line, _json, api_guard as _api, read_json_body,
                         resolve_identity, same_origin)
@@ -640,7 +641,7 @@ async def save_document(doc_id: str, request: Request):
         return _json(422, {"error": "the write was rejected", "detail": str(e)})
     except kb_commit.CommitAuthExpired as e:
         return _json(401, {"error": "your Access session expired, reload "
-                                    "team.convivy.com and save again",
+                                    f"{site_config.address_or_name()} and save again",
                            "detail": str(e)})
     except kb_commit.CommitUnavailable:
         return _json(503, {"error": "saving is unavailable on this server; nothing was changed"})

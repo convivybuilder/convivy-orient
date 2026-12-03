@@ -30,6 +30,7 @@ import kb_commit
 import kb_write_api
 import library_client
 import server as srv
+import site_config
 
 # Captured before any fixture stubs it, for the test of the gate itself.
 _REAL_ACCESS_ENFORCED = kb_write_api._access_enforced
@@ -609,7 +610,26 @@ def test_an_expired_access_session_tells_the_human_to_reload(client, monkeypatch
     r = client.post(f"/api/kb/documents/{DOC}/save", headers=_human("mem@example.com"),
                     json={"content_sha": _OPEN_SHA, "body": _SOME_VALID_BODY})
     assert r.status_code == 401
-    assert "your Access session expired, reload team.convivy.com" in r.json()["error"]
+    assert "your Access session expired, reload Orient" in r.json()["error"]
+
+
+def test_an_expired_access_session_names_the_configured_address(client, monkeypatch, tmp_path):
+    cfgfile = tmp_path / "site.json"
+    cfgfile.write_text(json.dumps({"name": "Acme", "address": "team.example.com"}))
+    monkeypatch.setattr(site_config, "CONFIG", cfgfile)
+    monkeypatch.setattr(library_client, "get_reference_checkout",
+                        lambda doc_id: _checkout_row(holder="mem@example.com"))
+    monkeypatch.setattr(library_client, "check_reference_admission",
+                        lambda fm, *, owner: library_client.AdmissionResult(may_land=True, errors=[]))
+
+    def expired(doc_id, *, body, actor, holder, base_sha, assertion):
+        raise kb_commit.CommitAuthExpired("(expired)")
+
+    monkeypatch.setattr(kb_commit, "commit_document", expired)
+    r = client.post(f"/api/kb/documents/{DOC}/save", headers=_human("mem@example.com"),
+                    json={"content_sha": _OPEN_SHA, "body": _SOME_VALID_BODY})
+    assert r.status_code == 401
+    assert "your Access session expired, reload team.example.com" in r.json()["error"]
 
 
 def test_a_save_forwards_the_requests_own_access_assertion(client, monkeypatch):

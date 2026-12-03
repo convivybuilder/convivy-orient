@@ -115,6 +115,7 @@ import merge_queue_build
 import orient_time
 import paths
 import release_notes_build
+import site_config
 import velocity_build
 import waypoints
 from logutil import clean_log_field
@@ -667,7 +668,12 @@ def _project_epics(repos: tuple[str, ...],
     for it in all_items:
         if it.parent_id and it.state in ISSUE_ACTIVE and it.type != ISSUE_TYPE_EPIC:
             child_counts[it.parent_id] = child_counts.get(it.parent_id, 0) + 1
-    open_epics = sorted((it for it in epics if it.state in ISSUE_ACTIVE),
+    # A declined epic keeps its stored state `open` (the Library leaves an
+    # unapproved epic's state alone and records the decline in `maturity`),
+    # so it is left out here: the operator has said its work will not happen.
+    # Its own issue page still reaches it and offers Repropose (CQ·210).
+    open_epics = sorted((it for it in epics if it.state in ISSUE_ACTIVE
+                         and (it.maturity or "").strip() != "declined"),
                         key=lambda it: it.created_at)
     resolved = sorted((it for it in epics if it.state in ISSUE_TERMINAL),
                       key=lambda it: (it.resolved_at or dt.datetime.min, it.created_at),
@@ -2074,6 +2080,12 @@ def _index_row(slug: str, unit: dict, courses: list | None, courses_unavailable:
     course = (next((c for c in courses if _product_on_unit(repos, c.product)), None)
              if courses is not None else None)
     cost_row = chart_house_build._cost_for(slug, cost_rollup) if cost_rollup is not None else None
+    # A black-box crew's runs are stripped from `cost_rollup` and summed into
+    # the one group total on Chart House and /crews (CQ·213), so its own cell
+    # says where they went rather than reading "no runs".
+    black_box = unit.get("private") is True or unit.get("reporting") == "black-box"
+    spend_cell = ("in the black-box total" if black_box and cost_rollup is not None
+                  else _index_spend_cell(cost_rollup, cost_row))
     chip_class, chip_label = _index_state_chip(
         course, cost_row, courses_unavailable=courses_unavailable,
         cost_unavailable=cost_rollup is None)
@@ -2083,7 +2095,7 @@ def _index_row(slug: str, unit: dict, courses: list | None, courses_unavailable:
             f'<span class="pir-course">{_index_course_cell(course, courses_unavailable)}</span>'
             f'<span class="pir-prs">{_index_pr_cell(repos, open_prs_cache, merge_counts)}</span>'
             f'<span class="pir-now">{escape(_index_now_cell(repos, sessions_result))}</span>'
-            f'<span class="pir-spend">{escape(_index_spend_cell(cost_rollup, cost_row))}</span>'
+            f'<span class="pir-spend">{escape(spend_cell)}</span>'
             f'<span class="chip {chip_class}">{escape(chip_label)}</span>'
             f'</a>')
     return chip_class, label, html
@@ -2124,7 +2136,14 @@ def live_html(scope: frozenset[str], whole_fleet: bool) -> str:
         except Exception:
             sessions_result = None
         try:
-            cost_rollup = chart_house_build._cost_rollup()
+            # Every black-box crew's own run is stripped out before any row's
+            # own spend cell looks itself up (CQ·213, the operator's
+            # 2026-11-27 ruling) — this index lists several projects side by
+            # side, the same shape Chart House and /crews apply the rule to.
+            # No "Black-box crews" total is added here: that figure lives on
+            # the two pages the ruling named, and adding a third copy of it
+            # is not what was asked.
+            cost_rollup = chart_house_build._without_black_box(chart_house_build._cost_rollup())
         except Exception:
             cost_rollup = None
         rows = [_index_row(slug, unit, courses, courses_unavailable, open_prs_cache,
@@ -2138,7 +2157,7 @@ def live_html(scope: frozenset[str], whole_fleet: bool) -> str:
         body_list = ds.empty_state("No projects in your scope.")
     body = f'''<div class="mq proj proj-index">
   <header class="mq-head">
-    <div class="eyebrow-line"><span class="dot"></span>team.convivy.com / projects</div>
+    <div class="eyebrow-line"><span class="dot"></span>{escape(site_config.address_or_name())} / projects</div>
     <h1>Projects</h1>
     <p class="lede">Every project you can see, each opening its own
     page — pull requests, recent merges, bead and Course.</p>

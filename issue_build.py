@@ -57,6 +57,7 @@ import model_catalog
 import design_system as ds
 from logutil import clean_log_field
 from markdown_render import md_to_html
+import site_config
 from url_safety import safe_http_url
 from control_db import (
     ISSUE_ACTIVE, ISSUE_CLAIMED, ISSUE_OPEN, ISSUE_PR_OPEN,
@@ -931,7 +932,7 @@ def _epics_page(sections_html: str, chips_html: str, count: int,
     when the comment budget was never hit."""
     body = f'''<div class="ops">
   <header class="ops-head">
-    <div class="eyebrow-line"><span class="dot"></span>team.convivy.com / engineering / epics</div>
+    <div class="eyebrow-line"><span class="dot"></span>{escape(site_config.address_or_name())} / engineering / epics</div>
     <h1>Epics</h1>
     <p class="lede"><span class="count" id="waitCount">{count}</span> active {"epic" if count == 1 else "epics"}{epics_trunc}, one section per project. Expand an epic for its work items. <a class="parked-link" href="/engineering/corrections">Corrections →</a></p>
     <div class="chips" id="chips">{chips_html}</div>
@@ -982,7 +983,7 @@ def _corrections_page(sections_html: str, chips_html: str, count: int,
     ) if resolved_html else ""
     body = f'''<div class="ops">
   <header class="ops-head">
-    <div class="eyebrow-line"><span class="dot"></span>team.convivy.com / engineering / corrections</div>
+    <div class="eyebrow-line"><span class="dot"></span>{escape(site_config.address_or_name())} / engineering / corrections</div>
     <h1>Corrections</h1>
     <p class="lede"><span class="count" id="waitCount">{count}</span> active {"correction" if count == 1 else "corrections"}, one queue per project. Expand a project for its work items. <a class="parked-link" href="/engineering/issues">Epics →</a></p>
     <div class="chips" id="chips">{chips_html}</div>
@@ -1462,26 +1463,39 @@ def _reviews_section(item: library_client.IssueRecord) -> str:
         if (rec.role, rec.reviewed_ref) in seen:
             continue
         seen.add((rec.role, rec.reviewed_ref))
-        verdict_cls = {"APPROVE": "ok", "REQUEST_CHANGES": "bad"}.get(rec.verdict, "other")
-        marks = []
+        stale_marks = []
         if rec.reviewed_ref != latest:
-            marks.append(f'<span class="rv-mark rv-stale">stale: the newest review is of '
-                         f'{escape(latest[:9])}</span>')
-        if rec.auth != "run-verified":
-            why = f" ({escape(rec.auth_reason)})" if rec.auth_reason else ""
-            marks.append(f'<span class="rv-mark rv-unverified">{escape(rec.auth)}{why}: '
-                         'does not count toward a merge</span>')
-        run = f' · run {escape(rec.run_id)}' if rec.run_id else ""
-        findings = (f'<ul class="rv-findings">{"".join(_finding_html(f) for f in rec.findings)}</ul>'
-                    if rec.findings else "")
-        entries.append(
-            f'<div class="rv" data-auth="{escape(rec.auth, quote=True)}">'
-            f'<div class="rv-head"><span class="rv-role">{escape(rec.role)}</span>'
-            f'<span class="rv-verdict rv-{verdict_cls}">{escape(rec.verdict)}</span>'
-            f'<span class="rv-meta">reviewed {escape(rec.reviewed_ref[:9])}{run}</span></div>'
-            f'{"".join(marks)}'
-            f'<div class="rv-body">{md_to_html(rec.prose)}</div>{findings}</div>')
+            stale_marks.append(f'<span class="rv-mark rv-stale">stale: the newest review is of '
+                               f'{escape(latest[:9])}</span>')
+        entries.append(review_record_html(rec, extra_marks=stale_marks))
     return f'<section class="spec-section reviews-section">{label}{"".join(entries)}</section>'
+
+
+def review_record_html(rec: library_client.ReviewRecord, *, extra_marks: list[str] | None = None) -> str:
+    """One review record's card — role, verdict, reviewed commit, auth state,
+    prose and findings. Shared between `_reviews_section`'s per-item list and
+    `review_record_build`'s single-record page, so the markup lives in one
+    place rather than two that drift.
+
+    `extra_marks` carries a mark only a caller with more than this one record
+    in view can compute — `_reviews_section`'s staleness note against a newer
+    record this one does not itself know about."""
+    verdict_cls = {"APPROVE": "ok", "REQUEST_CHANGES": "bad"}.get(rec.verdict, "other")
+    marks = list(extra_marks or [])
+    if rec.auth != "run-verified":
+        why = f" ({escape(rec.auth_reason)})" if rec.auth_reason else ""
+        marks.append(f'<span class="rv-mark rv-unverified">{escape(rec.auth)}{why}: '
+                     'does not count toward a merge</span>')
+    run = f' · run {escape(rec.run_id)}' if rec.run_id else ""
+    findings = (f'<ul class="rv-findings">{"".join(_finding_html(f) for f in rec.findings)}</ul>'
+                if rec.findings else "")
+    return (
+        f'<div class="rv" data-auth="{escape(rec.auth, quote=True)}">'
+        f'<div class="rv-head"><span class="rv-role">{escape(rec.role)}</span>'
+        f'<span class="rv-verdict rv-{verdict_cls}">{escape(rec.verdict)}</span>'
+        f'<span class="rv-meta">reviewed {escape(rec.reviewed_ref[:9])}{run}</span></div>'
+        f'{"".join(marks)}'
+        f'<div class="rv-body">{md_to_html(rec.prose)}</div>{findings}</div>')
 
 
 def _spec_section(item: library_client.IssueRecord) -> str:
@@ -1720,7 +1734,7 @@ def _course_section(course: "library_client.CourseRecord") -> str:
 def _course_page(sections_html: str) -> str:
     body = f'''<div class="ops">
   <header class="ops-head">
-    <div class="eyebrow-line"><span class="dot"></span>team.convivy.com / engineering / course</div>
+    <div class="eyebrow-line"><span class="dot"></span>{escape(site_config.address_or_name())} / engineering / course</div>
     <h1>Course</h1>
     <p class="lede">Each project's Course, in the order its steps run.</p>
   </header>

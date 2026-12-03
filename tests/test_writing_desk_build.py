@@ -101,7 +101,7 @@ def test_published_section_renders_and_calls_the_posts_route(client):
 
 def test_a_published_post_links_to_where_it_actually_lives(client):
     """**The link broke twice before anything pinned it** (reviewer, PR #195).
-    It pointed at `lab.convivy.com/field-notes/<slug>.html` — the host publish
+    It pointed at the old lab host's `/field-notes/<slug>.html`, the host publish
     stopped writing to — so an operator clicking through to check a post they
     had just published would land on a 404. Nothing asserted the href, which is
     why it shipped unnoticed and why the fix needed a second round.
@@ -116,8 +116,9 @@ def test_a_published_post_links_to_where_it_actually_lives(client):
 
     assert '"https://convivybuilder.org/journal/"' in href
     assert '+ "/";' in href, "the post URL ends with the trailing slash the site requires"
-    assert "convivy.com" not in href
-    assert "lab.convivy.com" not in href
+    # The journal's URL is the only host on the line, so the retired lab
+    # host cannot come back beside it.
+    assert href.count("://") == 1
     assert ".html" not in href
 
 
@@ -175,7 +176,7 @@ def test_the_live_post_warning_says_publish_is_what_reaches_the_journal(client):
     )
     assert "where it goes live a couple of minutes later. Save leaves the journal " in r.text
     assert "within the hour" not in r.text
-    assert "pushes that change to convivy.com" not in r.text
+    assert "pushes that change to" not in r.text
     assert "\\u2014" not in r.text
     # A warning styled as a success note reads as reassurance, which is the
     # tone the finding was about.

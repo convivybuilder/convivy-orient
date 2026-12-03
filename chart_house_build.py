@@ -50,7 +50,13 @@ Reads five sources:
   `_cost_for` returning `None` (not `$0.00`) for a project with no finished
   run in the window is the expected, common case, and the page must never
   render that `None` as a zero-dollar figure — a real zero and "nothing ran"
-  would otherwise look identical.
+  would otherwise look identical. Every black-box crew's own run
+  (`crew_registry.black_box_cost_keys()`: `private: true`, or the newer
+  `reporting: "black-box"`) is pulled out of the rollup before any row looks
+  itself up, and summed instead into one "Black-box crews" total shown only
+  to a whole-fleet viewer (the operator's 2026-11-27 ruling) — `/crews` reads
+  the same two functions (`_black_box_cost`/`_without_black_box`) so the two
+  pages agree on the group.
 - The open-PR queue, from `merge_queue_build.cached_open_prs()` — the
   read-only cache accessor, never the fetching `_fetch_open_prs()`, so this
   page never reads the Library on its own account; it rides whatever is
@@ -79,6 +85,7 @@ import issue_build
 import library_client
 from logutil import clean_log_field
 import merge_queue_build
+import site_config
 import waypoints
 from paths import STATE_ROOT
 
@@ -184,6 +191,51 @@ def _cost_for(name: str, rollup: dict) -> dict | None:
     return total if found else None
 
 
+# --- the black-box group (the operator's 2026-11-27 ruling) -----------------
+#
+# Every black-box crew's spend — `private: true`, and now `reporting:
+# "black-box"` for a unit (Ask) that cannot be marked `private` without
+# stripping connectors it needs — is tracked as one group rather than its own
+# line on a page that lists several projects or crews side by side. `/crews`
+# reads these same three functions (`crews_build.live_html`), so the two
+# pages cannot disagree about which runs are in the group or what it totals.
+
+
+def _black_box_cost_keys() -> frozenset[str]:
+    """`crew_registry.black_box_cost_keys()`, the empty set on an unreadable
+    registry — today's behaviour, no group, the same fallback
+    `_cost_aliases` takes rather than a stale copy of the key set."""
+    try:
+        return crew_registry.black_box_cost_keys()
+    except crew_registry.RegistryUnavailable:
+        return frozenset()
+
+
+def _black_box_cost(rollup: dict) -> dict | None:
+    """The black-box group's own total over `rollup`: every
+    `_black_box_cost_keys()` entry present, summed into one row naming no
+    crew. None (not a zeroed row) when none of them ran this window,
+    matching `_cost_for`'s own None convention."""
+    total = {"cost_usd": 0.0, "runs": 0}
+    found = False
+    for key in _black_box_cost_keys():
+        row = rollup.get(key)
+        if row:
+            found = True
+            total["cost_usd"] += row["cost_usd"]
+            total["runs"] += row["runs"]
+    return total if found else None
+
+
+def _without_black_box(rollup: dict) -> dict:
+    """`rollup` with every black-box cost-ledger key removed, so a
+    per-product or per-crew lookup through `_cost_for` can never surface a
+    black-box unit's own runs under its own name — the group's total is
+    `_black_box_cost` above, read from the rollup before this strips it."""
+    keys = _black_box_cost_keys()
+    return {k: v for k, v in rollup.items() if k not in keys}
+
+
 def _log_swallowed(what: str, ex: BaseException) -> None:
     """Print a swallowed exception to stderr, and never raise doing it.
 
@@ -196,7 +248,7 @@ def _log_swallowed(what: str, ex: BaseException) -> None:
 
     stderr rather than a logger because this repo has no logging setup on the
     render path; launchd captures it into the serve log, the same
-    guaranteed-visible local path every launchd job uses.
+    guaranteed-visible local path `deploy_watch` uses.
 
     Exception text is caller-influenced — a malformed id can shape a Library
     error message — so it goes through `logutil.clean_log_field`, the same
@@ -887,10 +939,11 @@ def _unattributed(rollup: dict) -> dict | None:
     return total if total["runs"] else None
 
 
-def _footnote_html(unattributed: dict | None) -> str:
-    """`unattributed` is shown only to a whole-fleet viewer (the caller
-    passes None otherwise): a run naming no project falls in no one's scope,
-    so it is a fleet-wide figure under E19·3."""
+def _footnote_html(unattributed: dict | None, black_box: dict | None = None) -> str:
+    """`unattributed` and `black_box` are each shown only to a whole-fleet
+    viewer (the caller passes None otherwise): a run naming no project falls
+    in no one's scope (E19·3), and a black-box crew's own name is never
+    shown to a scoped viewer either."""
     cost_fn = ""
     if unattributed:
         n = unattributed["runs"]
@@ -898,8 +951,16 @@ def _footnote_html(unattributed: dict | None) -> str:
                    f'{n} finished run{"s" if n != 1 else ""} in the last {WINDOW_DAYS} days '
                    f'(${unattributed["cost_usd"]:,.2f}) name no project, so no row above '
                    f'counts {"them" if n != 1 else "it"}.</p>')
+    black_box_fn = ""
+    if black_box:
+        n = black_box["runs"]
+        black_box_fn = (f'<p id="fn-black-box"><strong>Black-box crews</strong> &mdash; '
+                        f'{n} finished run{"s" if n != 1 else ""} in the last {WINDOW_DAYS} days '
+                        f'(${black_box["cost_usd"]:,.2f}), tracked as one group rather than a '
+                        f'row of their own.</p>')
     return f'''<div class="foot">
     {cost_fn}
+    {black_box_fn}
     <p>The PR ribbon reads the merge queue&rsquo;s feed. The open queue comes first
     &mdash; each pull request is a draft, in review, in CI, or ready to merge &mdash;
     because it is work someone can act on; the trailing count is merges over
@@ -927,6 +988,8 @@ def live_html(scope: frozenset[str] = issue_build._ALL_PRODUCTS) -> str:
     rollup = _cost_rollup()
     whole_fleet = "*" in scope or crew_registry.covers_every_project(scope)
     unattributed = _unattributed(rollup) if whole_fleet else None
+    black_box = _black_box_cost(rollup) if whole_fleet else None
+    rollup = _without_black_box(rollup)
     open_prs = merge_queue_build.cached_open_prs()
     merge_counts = _merge_counts_by_repo()
 
@@ -959,7 +1022,7 @@ def live_html(scope: frozenset[str] = issue_build._ALL_PRODUCTS) -> str:
 
     body = f'''<div class="ch">
   <header class="ch-head">
-    <div class="eyebrow-line"><span class="dot"></span>team.convivy.com / chart house</div>
+    <div class="eyebrow-line"><span class="dot"></span>{escape(site_config.address_or_name())} / chart house</div>
     <h1>Chart House</h1>
     <p class="lede">Where each project is along its Course, and whether it is moving.
     A step is <em>done</em>, <em>approved</em> ahead of the ship, <em>proposed</em> and
@@ -985,7 +1048,7 @@ def live_html(scope: frozenset[str] = issue_build._ALL_PRODUCTS) -> str:
       </div>
       {rows_html}
     </div></div>
-    {_footnote_html(unattributed)}
+    {_footnote_html(unattributed, black_box)}
   </div>
 </div>'''
     return ds.page_shell(title="Chart House",

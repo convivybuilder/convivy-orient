@@ -63,6 +63,7 @@ import library_client
 from control_db import PRIVACY_INTERNAL
 from markdown_render import md_to_html
 from models import utcnow
+import site_config
 from url_safety import safe_http_url
 from paths import STATE_ROOT
 
@@ -246,7 +247,7 @@ def _page(cards_html: str, chips_html: str, total: int, embedded: int | None,
                            for k in _KNOWN_KINDS)
     body = f'''<div class="ops">
   <header class="ops-head">
-    <div class="eyebrow-line"><span class="dot"></span>team.convivy.com / archives</div>
+    <div class="eyebrow-line"><span class="dot"></span>{escape(site_config.address_or_name())} / archives</div>
     <h1>Archives</h1>
     <p class="lede">Everything captured that isn't canonical knowledge —
       <span class="count">{total:,}</span> so far · {src_bits} · {coverage} embedded</p>

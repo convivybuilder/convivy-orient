@@ -2249,13 +2249,13 @@ def test_resolve_base_url_allows_plain_http_on_loopback(loopback):
 
 
 def test_resolve_base_url_allows_https_on_a_remote_host():
-    remote = "https://library.internal.convivy.com"
+    remote = "https://library.internal.example.com"
     assert library_client._resolve_base_url(remote) == remote
 
 
 @pytest.mark.parametrize("remote_http", [
-    "http://library.internal.convivy.com",
-    "http://library.internal.convivy.com:8100",
+    "http://library.internal.example.com",
+    "http://library.internal.example.com:8100",
     "http://203.0.113.10:8100",
 ])
 def test_resolve_base_url_refuses_plain_http_on_a_remote_host(remote_http):
@@ -3313,6 +3313,513 @@ def test_write_policy_does_not_run_the_agent_credential_check(monkeypatch, token
         agent="scout", crew="test", model="claude-sonnet-5", target="WebFetch",
         decision="deny", acting_human="operator@example.com")
     assert seen == ["/policy"]  # the write only — no /whoami check
+
+
+# --- extra read-dir grants (Library-Protocol 1.5, CQ·211,
+# issue_01M8CHG5M26XAYPH4B1828B537) ------------------------------------------
+
+
+def _read_dir_row(n: int, agent="scout", crew="photo-captioner"):
+    return {"agent": agent, "crew": crew, "path": f"/srv/archive/box-{n}",
+            "created_by": "operator@example.com", "created_at": "2026-11-01T00:00:00Z"}
+
+
+def test_list_read_dirs_sends_protocol_1_5_and_narrows_by_agent_and_crew(
+        monkeypatch, token_env):
+    """Read under the APPROVED-CLIENT credential: the Library gates `GET
+    /policy/read-dirs` like a write (`policy.write` plus `kind ==
+    "approved_client"`, library#399), so the agent credential is refused 403."""
+    seen = {}
+
+    def fake_urlopen(req, timeout=None):
+        seen["auth"] = req.headers["Authorization"]
+        seen["protocol"] = req.headers["Library-protocol"]
+        seen["params"] = _query(req.full_url)
+        return _FakeResponse({"rows": [_read_dir_row(0)], "count": 1, "total": 1,
+                              "offset": 0, "truncated": False, "version": 1})
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    got = library_client.list_read_dirs(agent="scout", crew="photo-captioner")
+
+    assert seen["auth"] == "Bearer test-client-token"
+    assert seen["protocol"] == "1.5"
+    assert seen["params"]["agent"] == "scout"
+    assert seen["params"]["crew"] == "photo-captioner"
+    assert len(got) == 1
+    assert got[0].path == "/srv/archive/box-0"
+    assert got[0].created_by == "operator@example.com"
+
+
+def test_list_read_dirs_pages_to_completion(monkeypatch, token_env):
+    """A page rendering one pair's grants must not silently drop rows past
+    the Library's own 200-row page cap — the same concern `_page_all` exists
+    for, walked by hand here because this route needs the 1.5 override."""
+    pages = [
+        {"rows": [_read_dir_row(0)], "count": 1, "total": 2, "offset": 0,
+         "truncated": True, "version": 3},
+        {"rows": [_read_dir_row(1)], "count": 1, "total": 2, "offset": 1,
+         "truncated": False, "version": 3},
+    ]
+
+    def fake_urlopen(req, timeout=None):
+        return _FakeResponse(pages.pop(0))
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    got = library_client.list_read_dirs(agent="scout", crew="photo-captioner")
+    assert [g.path for g in got] == ["/srv/archive/box-0", "/srv/archive/box-1"]
+
+
+@pytest.mark.parametrize("field", ["agent", "crew"])
+def test_list_read_dirs_raises_locally_on_empty_after_strip(field, monkeypatch, token_env):
+    def fake_urlopen(req, timeout=None):
+        raise AssertionError("must not make a request for a value empty after stripping")
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    kwargs = {"agent": "scout", "crew": "photo-captioner"}
+    kwargs[field] = "   "
+    with pytest.raises(ValueError, match=field):
+        library_client.list_read_dirs(**kwargs)
+
+
+def _read_dir_write_response(**over):
+    base = {"agent": "scout", "crew": "photo-captioner", "path": "/srv/archive/box-0",
+            "created_by": "operator@example.com", "created_at": "2026-11-01T00:00:00Z",
+            "acting_human": "operator@example.com", "attested_by": "orient", "version": 2}
+    base.update(over)
+    return base
+
+
+def test_add_read_dir_puts_under_the_client_credential_at_protocol_1_5(monkeypatch, token_env):
+    seen = {}
+
+    def fake_urlopen(req, timeout=None):
+        seen["method"] = req.get_method()
+        seen["url"] = req.full_url
+        seen["auth"] = req.headers["Authorization"]
+        seen["protocol"] = req.headers["Library-protocol"]
+        seen["body"] = json.loads(req.data)
+        return _FakeResponse(_read_dir_write_response())
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    got = library_client.add_read_dir(
+        agent="scout", crew="photo-captioner", path="/srv/archive/box-0",
+        acting_human="operator@example.com")
+
+    assert seen["method"] == "PUT"
+    assert seen["url"].endswith("/policy/read-dirs")
+    assert seen["auth"] == "Bearer test-client-token"
+    assert seen["protocol"] == "1.5"
+    assert seen["body"] == {
+        "agent": "scout", "crew": "photo-captioner", "path": "/srv/archive/box-0",
+        "acting_human": "operator@example.com"}
+    assert got == _read_dir_write_response()
+
+
+@pytest.mark.parametrize("field", ["agent", "crew", "acting_human"])
+def test_add_read_dir_raises_locally_on_an_empty_field(field, monkeypatch, token_env):
+    def fake_urlopen(req, timeout=None):
+        raise AssertionError("must not make a request for a field empty after stripping")
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    kwargs = {"agent": "scout", "crew": "photo-captioner", "path": "/srv/archive/box-0",
+              "acting_human": "operator@example.com"}
+    kwargs[field] = "   "
+    with pytest.raises(ValueError, match=field):
+        library_client.add_read_dir(**kwargs)
+
+
+@pytest.mark.parametrize("func, method", [("add_read_dir", "PUT"), ("remove_read_dir", "DELETE")])
+@pytest.mark.parametrize("path", [None, 123, "   "])
+def test_a_missing_non_string_or_blank_path_is_sent_for_the_library_to_word(
+        func, method, path, monkeypatch, token_env):
+    """Every path rule, "not a string" and "empty" included, is the Library's
+    to enforce and word (Library-Protocol 1.5). A local `.strip()` on a
+    non-string used to raise AttributeError, which the API route reported as
+    "the Library was unreachable" (review of PR 468)."""
+    seen = {}
+
+    def fake_urlopen(req, timeout=None):
+        seen["method"] = req.get_method()
+        seen["body"] = json.loads(req.data)
+        raise urllib.error.HTTPError(req.full_url, 400, "Bad Request", {},
+                                     io.BytesIO(b'{"detail": "path is not a string"}'))
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    with pytest.raises(library_client.ReadDirRefused):
+        getattr(library_client, func)(agent="scout", crew="photo-captioner", path=path,
+                                      acting_human="operator@example.com")
+    assert seen["method"] == method
+    assert seen["body"]["path"] == path
+
+
+def test_add_read_dir_400_raises_read_dir_refused_with_the_librarys_wording(
+        monkeypatch, token_env):
+    def fake_urlopen(req, timeout=None):
+        raise _raw_http_error(400, json.dumps(
+            {"error": "path must have at least three components"}).encode())
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    with pytest.raises(library_client.ReadDirRefused) as caught:
+        library_client.add_read_dir(
+            agent="scout", crew="photo-captioner", path="/x",
+            acting_human="operator@example.com")
+    assert caught.value.status == 400
+    assert "three components" in caught.value.message
+
+
+def test_add_read_dir_403_is_not_dressed_up_as_a_refusal(monkeypatch, token_env):
+    """A stale approved-client credential must surface loudly, not collapse
+    into the same shape a malformed path produces — `policy_api.py` treats a
+    403 here as a deployment fault, never a caller refusal, the same split
+    `write_policy`'s own 403 gets."""
+    def fake_urlopen(req, timeout=None):
+        raise _raw_http_error(403, b"forbidden")
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    with pytest.raises(urllib.error.HTTPError):
+        library_client.add_read_dir(
+            agent="scout", crew="photo-captioner", path="/srv/archive/box-0",
+            acting_human="operator@example.com")
+
+
+def test_add_read_dir_does_not_run_the_agent_credential_check(monkeypatch, token_env):
+    monkeypatch.setattr(library_client, "_AGENT_CREDENTIAL_VERIFIED", False)
+    fake, seen = _whoami_first(["signal.read", "signal.customer"],
+                               lambda req: _FakeResponse(_read_dir_write_response()),
+                               kind="approved_client")
+    monkeypatch.setattr(urllib.request, "urlopen", fake)
+
+    library_client.add_read_dir(
+        agent="scout", crew="photo-captioner", path="/srv/archive/box-0",
+        acting_human="operator@example.com")
+    assert seen == ["/policy/read-dirs"]  # the write only — no /whoami check
+
+
+def test_remove_read_dir_deletes_under_the_client_credential_at_protocol_1_5(
+        monkeypatch, token_env):
+    seen = {}
+
+    def fake_urlopen(req, timeout=None):
+        seen["method"] = req.get_method()
+        seen["protocol"] = req.headers["Library-protocol"]
+        seen["body"] = json.loads(req.data)
+        return _FakeResponse({"agent": "scout", "crew": "photo-captioner",
+                              "path": "/srv/archive/box-0",
+                              "acting_human": "operator@example.com", "version": 3})
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    got = library_client.remove_read_dir(
+        agent="scout", crew="photo-captioner", path="/srv/archive/box-0",
+        acting_human="operator@example.com")
+
+    assert seen["method"] == "DELETE"
+    assert seen["protocol"] == "1.5"
+    assert seen["body"] == {
+        "agent": "scout", "crew": "photo-captioner", "path": "/srv/archive/box-0",
+        "acting_human": "operator@example.com"}
+    assert got["version"] == 3
+
+
+def test_remove_read_dir_404_returns_none(monkeypatch, token_env):
+    def fake_urlopen(req, timeout=None):
+        raise urllib.error.HTTPError(req.full_url, 404, "not found", {}, None)
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    assert library_client.remove_read_dir(
+        agent="scout", crew="photo-captioner", path="/srv/archive/box-0",
+        acting_human="operator@example.com") is None
+
+
+def test_remove_read_dir_400_raises_read_dir_refused(monkeypatch, token_env):
+    def fake_urlopen(req, timeout=None):
+        raise _raw_http_error(400, json.dumps({"error": "path is relative"}).encode())
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    with pytest.raises(library_client.ReadDirRefused) as caught:
+        library_client.remove_read_dir(
+            agent="scout", crew="photo-captioner", path="x",
+            acting_human="operator@example.com")
+    assert "relative" in caught.value.message
+
+
+@pytest.mark.parametrize("field", ["agent", "crew", "acting_human"])
+def test_remove_read_dir_raises_locally_on_an_empty_field(field, monkeypatch, token_env):
+    def fake_urlopen(req, timeout=None):
+        raise AssertionError("must not make a request for a field empty after stripping")
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    kwargs = {"agent": "scout", "crew": "photo-captioner", "path": "/srv/archive/box-0",
+              "acting_human": "operator@example.com"}
+    kwargs[field] = "   "
+    with pytest.raises(ValueError, match=field):
+        library_client.remove_read_dir(**kwargs)
+
+
+# --- the Library's own roster (CQ·158) --------------------------------------
+
+
+def _roster_row(name: str, source_doc=None):
+    return {"name": name, "source_doc": source_doc}
+
+
+def test_list_roster_reads_one_unpaged_response_with_no_params(monkeypatch, token_env):
+    """The Library's `GET /roster` answers `{"agents": [...], "count": n}` and
+    refuses any query parameter, so the client sends none and reads `agents`."""
+    seen = []
+
+    def fake_urlopen(req, timeout=None):
+        seen.append(req.full_url)
+        return _FakeResponse({"agents": [
+            _roster_row("coder"),
+            _roster_row("scout", source_doc="agent-platform/agents/scout")], "count": 2})
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    got = library_client.list_roster()
+    assert len(seen) == 1 and seen[0].endswith("/roster")
+    assert [r.name for r in got] == ["coder", "scout"]
+    assert got[0].source_doc is None
+    assert got[1].source_doc == "agent-platform/agents/scout"
+
+
+def test_list_roster_reads_on_the_agent_credential(monkeypatch, token_env):
+    """An ordinary read, not one of the human-reserved writes — matching
+    `list_profiles`."""
+    seen = {}
+
+    def fake_urlopen(req, timeout=None):
+        seen["auth"] = req.headers["Authorization"]
+        return _FakeResponse({"agents": [_roster_row("coder")], "count": 1})
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    library_client.list_roster()
+    assert seen["auth"] == "Bearer test-token"
+
+
+# --- an agent-wide model setting (Library-Protocol 1.6, CQ·158) ------------
+
+
+def _setting_row(agent="coder", model="claude-sonnet-5", acting_human="operator@example.com",
+                 reason=None, set_at="2026-11-20T18:00:00Z"):
+    return {"agent": agent, "scope": "everywhere", "project": None, "model": model,
+            "reason": reason, "acting_human": acting_human, "set_by_client": "convivy-orient",
+            "set_at": set_at}
+
+
+def test_set_agent_model_posts_project_null_under_the_client_credential_at_protocol_1_6(
+        monkeypatch, token_env):
+    seen = {}
+
+    def fake_urlopen(req, timeout=None):
+        seen["method"] = req.get_method()
+        seen["url"] = req.full_url
+        seen["auth"] = req.headers["Authorization"]
+        seen["protocol"] = req.headers["Library-protocol"]
+        seen["body"] = json.loads(req.data)
+        return _FakeResponse({"setting": _setting_row()})
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    got = library_client.set_agent_model(
+        "coder", model="claude-sonnet-5", acting_human="operator@example.com",
+        reason="the usual")
+
+    assert seen["method"] == "POST"
+    assert seen["url"].endswith("/agents/coder/model")
+    assert seen["auth"] == "Bearer test-client-token"
+    assert seen["protocol"] == "1.6"
+    assert seen["body"] == {"project": None, "model": "claude-sonnet-5",
+                            "acting_human": "operator@example.com", "reason": "the usual"}
+    assert got.agent == "coder"
+    assert got.scope == "everywhere"
+    assert got.model == "claude-sonnet-5"
+
+
+def test_clear_agent_model_sends_model_null(monkeypatch, token_env):
+    seen = {}
+
+    def fake_urlopen(req, timeout=None):
+        seen["body"] = json.loads(req.data)
+        return _FakeResponse({"setting": None, "cleared": _setting_row()})
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    got = library_client.clear_agent_model("coder", acting_human="operator@example.com")
+
+    assert seen["body"] == {"project": None, "model": None, "acting_human": "operator@example.com"}
+    assert got.agent == "coder"
+
+
+def test_clear_agent_model_404_no_setting_returns_none(monkeypatch, token_env):
+    def fake_urlopen(req, timeout=None):
+        raise _raw_http_error(404, json.dumps({"reason": "no_setting"}).encode())
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    assert library_client.clear_agent_model("coder", acting_human="operator@example.com") is None
+
+
+def test_clear_agent_model_404_unknown_agent_raises_agent_model_refused(monkeypatch, token_env):
+    """A 404 is not always `no_setting` — an agent with no row on the
+    Library's own roster also answers 404, and that one must raise rather
+    than read as an idempotent clear."""
+    def fake_urlopen(req, timeout=None):
+        raise _raw_http_error(404, json.dumps({"reason": "unknown_agent",
+                                               "error": "no such roster agent"}).encode())
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    with pytest.raises(library_client.AgentModelRefused) as caught:
+        library_client.clear_agent_model("coder", acting_human="operator@example.com")
+    assert caught.value.status == 404
+    assert "no such roster agent" in caught.value.message
+
+
+def test_set_agent_model_403_raises_agent_model_refused_with_the_librarys_wording(
+        monkeypatch, token_env):
+    def fake_urlopen(req, timeout=None):
+        raise _raw_http_error(403, json.dumps(
+            {"reason": "fable_default_refused",
+             "error": "an agent-wide setting may not name claude-fable-5-2"}).encode())
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    with pytest.raises(library_client.AgentModelRefused) as caught:
+        library_client.set_agent_model(
+            "coder", model="claude-fable-5-2", acting_human="operator@example.com")
+    assert caught.value.status == 403
+    assert "claude-fable-5-2" in caught.value.message
+
+
+def test_set_agent_model_500_propagates_as_the_fault_it_is(monkeypatch, token_env):
+    def fake_urlopen(req, timeout=None):
+        raise _raw_http_error(500, b"internal error")
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    with pytest.raises(urllib.error.HTTPError):
+        library_client.set_agent_model(
+            "coder", model="claude-sonnet-5", acting_human="operator@example.com")
+
+
+# --- CQ·159: narrowing an agent model setting to one project ---------------
+
+
+def test_set_agent_model_sends_the_given_project_slug(monkeypatch, token_env):
+    seen = {}
+
+    def fake_urlopen(req, timeout=None):
+        seen["body"] = json.loads(req.data)
+        return _FakeResponse({"setting": _setting_row()})
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    library_client.set_agent_model(
+        "coder", model="claude-sonnet-5", acting_human="operator@example.com", project="alpha")
+    assert seen["body"] == {"project": "alpha", "model": "claude-sonnet-5",
+                            "acting_human": "operator@example.com"}
+
+
+def test_set_agent_model_defaults_project_to_null(monkeypatch, token_env):
+    """Unchanged from before CQ·159: a caller naming no `project` still
+    narrows nothing."""
+    seen = {}
+
+    def fake_urlopen(req, timeout=None):
+        seen["body"] = json.loads(req.data)
+        return _FakeResponse({"setting": _setting_row()})
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    library_client.set_agent_model(
+        "coder", model="claude-sonnet-5", acting_human="operator@example.com")
+    assert seen["body"]["project"] is None
+
+
+def test_clear_agent_model_sends_the_given_project_slug(monkeypatch, token_env):
+    seen = {}
+
+    def fake_urlopen(req, timeout=None):
+        seen["body"] = json.loads(req.data)
+        return _FakeResponse({"setting": None, "cleared": _setting_row()})
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    library_client.clear_agent_model(
+        "coder", acting_human="operator@example.com", project="beta")
+    assert seen["body"] == {"project": "beta", "model": None, "acting_human": "operator@example.com"}
+
+
+def test_a_project_unknown_project_refusal_raises_agent_model_refused_at_400(
+        monkeypatch, token_env):
+    def fake_urlopen(req, timeout=None):
+        raise _raw_http_error(400, json.dumps(
+            {"reason": "unknown_project",
+             "error": 'unknown project "nope"; known: alpha, beta'}).encode())
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    with pytest.raises(library_client.AgentModelRefused) as caught:
+        library_client.set_agent_model(
+            "coder", model="claude-sonnet-5", acting_human="operator@example.com", project="nope")
+    assert caught.value.status == 400
+    assert "unknown project" in caught.value.message
+
+
+def test_a_registry_unavailable_refusal_raises_agent_model_refused_at_503_not_propagating(
+        monkeypatch, token_env):
+    """A 503 here is a refusal, not the fault a bare 5xx would be
+    (`_agent_model_post`'s own docstring) — the Library's project registry
+    being unreadable is a condition `agent_model_api.py` carries to the
+    caller rather than letting propagate as a 500."""
+    def fake_urlopen(req, timeout=None):
+        raise _raw_http_error(503, json.dumps(
+            {"reason": "registry_unavailable",
+             "error": "the project registry is unavailable"}).encode())
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    with pytest.raises(library_client.AgentModelRefused) as caught:
+        library_client.set_agent_model(
+            "coder", model="claude-sonnet-5", acting_human="operator@example.com", project="alpha")
+    assert caught.value.status == 503
+    assert "registry is unavailable" in caught.value.message
+
+
+def test_list_model_settings_pages_to_completion_under_the_client_credential(
+        monkeypatch, token_env):
+    pages = [
+        {"rows": [_setting_row(agent="coder")], "count": 1, "total": 2, "offset": 0,
+         "truncated": True},
+        {"rows": [_setting_row(agent="scout")], "count": 1, "total": 2, "offset": 1,
+         "truncated": False},
+    ]
+    seen = {}
+
+    def fake_urlopen(req, timeout=None):
+        seen["auth"] = req.headers["Authorization"]
+        seen["protocol"] = req.headers["Library-protocol"]
+        return _FakeResponse(pages.pop(0))
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    got = library_client.list_model_settings(project="*")
+    assert [s.agent for s in got] == ["coder", "scout"]
+    assert seen["auth"] == "Bearer test-client-token"
+    assert seen["protocol"] == "1.6"
+
+
+def test_list_model_settings_sends_the_project_star_sentinel_unchanged(monkeypatch, token_env):
+    seen = {}
+
+    def fake_urlopen(req, timeout=None):
+        seen["params"] = _query(req.full_url)
+        return _FakeResponse({"rows": [], "truncated": False})
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    library_client.list_model_settings(project="*")
+    assert seen["params"]["project"] == "*"
+    assert "agent" not in seen["params"]
+
+
+def test_list_model_settings_narrows_by_agent(monkeypatch, token_env):
+    seen = {}
+
+    def fake_urlopen(req, timeout=None):
+        seen["params"] = _query(req.full_url)
+        return _FakeResponse({"rows": [], "truncated": False})
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    library_client.list_model_settings(agent="coder")
+    assert seen["params"]["agent"] == "coder"
+    assert "project" not in seen["params"]
 
 
 # --- machine-state sample on a Library timeout (issue_01M2KW4H2CTXXXM2JKWB6NZG09) ---
@@ -4498,3 +5005,87 @@ def test_list_coverage_maps_a_real_percent(monkeypatch, token_env):
     got = library_client.list_coverage()
     assert got[0].percent == 92.69
     assert got[0].branch == "main"
+
+
+# --- one review record by id (CQ·212, GET /review-records/{id}) -------------
+
+
+def _review_record_row(n: int, *, product: str | None = "alpha") -> dict:
+    """A minimal-but-complete `GET /review-records/{id}`-shaped row — every
+    key `library_client._review_record` reads, plus two the route serves and
+    this client ignores (`version`, `content_sha`), matching the shape
+    `test_the_client_reads_the_route_by_repo_identity_and_pr` (in
+    test_issue_build.py) already pins for the list route's own rows, minus
+    `identity_key`/`paths`/`doc_ids`/`item_ids`/`signal_id` since this test
+    only has to show those are safe to ignore, not that every one exists."""
+    return {
+        "id": f"rev_{n:04d}", "repo_identity": "github:convivy/alpha", "pr": 350,
+        "reviewed_ref": "b" * 40, "role": "reviewer", "run_id": "run-1",
+        "verdict": "APPROVE", "findings": [], "prose": "ok",
+        "auth": "run-verified", "auth_reason": None, "product": product,
+        "created_at": "2026-09-30T15:00:00Z", "updated_at": "2026-09-30T15:00:00Z",
+        "version": 1, "content_sha": "x",
+    }
+
+
+def test_get_review_record_returns_the_record(monkeypatch, token_env):
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=None: _FakeResponse(
+        _review_record_row(1)))
+    rec = library_client.get_review_record("rev_0001")
+    assert rec is not None
+    assert rec.id == "rev_0001" and rec.role == "reviewer" and rec.product == "alpha"
+    assert rec.created_at == dt.datetime(2026, 9, 30, 15, 0)
+
+
+def test_get_review_record_null_product_reads_as_none(monkeypatch, token_env):
+    """A record the Library could not attribute to a project — `server.py`'s
+    route treats this as out of scope for anyone but a whole-fleet viewer."""
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=None: _FakeResponse(
+        _review_record_row(2, product=None)))
+    assert library_client.get_review_record("rev_0002").product is None
+
+
+def test_get_review_record_url_quotes_a_slash_bearing_id(monkeypatch, token_env):
+    """The id is quoted into the path, matching `get_reference_document`'s own
+    rule, so a slash or a query string embedded in it cannot redirect the
+    request to a different route."""
+    seen = {}
+
+    def fake_urlopen(req, timeout=None):
+        seen["path"] = urllib.parse.urlsplit(req.full_url).path
+        return _FakeResponse(_review_record_row(1))
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    library_client.get_review_record("rev/0001?x=1")
+    assert seen["path"] == "/review-records/rev%2F0001%3Fx%3D1"
+
+
+def test_get_review_record_404_is_none_not_an_exception(monkeypatch, token_env):
+    def fake_urlopen(req, timeout=None):
+        raise urllib.error.HTTPError(req.full_url, 404, "not found", {}, None)
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    assert library_client.get_review_record("rev_missing") is None
+
+
+def test_get_review_record_other_failure_raises(monkeypatch, token_env):
+    """Every failure but a 404 must raise, never collapse to None — this
+    module's rule for every read (module docstring)."""
+    def fake_urlopen(req, timeout=None):
+        raise urllib.error.HTTPError(req.full_url, 500, "boom", {}, None)
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    with pytest.raises(urllib.error.HTTPError):
+        library_client.get_review_record("rev_0001")
+
+
+def test_list_review_records_still_works_with_no_product_key(monkeypatch, token_env):
+    """The list route's own rows carry no `product` key at all (only the
+    single-record route does) — `ReviewRecord.product` must default rather
+    than raise a KeyError, so `list_review_records` keeps working unchanged."""
+    row = _review_record_row(3)
+    del row["product"]
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=None: _FakeResponse(
+        {"review_records": [row], "truncated": False}))
+    [rec] = library_client.list_review_records("github:convivy/alpha", 350)
+    assert rec.product is None

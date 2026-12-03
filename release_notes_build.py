@@ -26,6 +26,7 @@ import archives_build
 import design_system as ds
 import library_client
 import orient_time
+import site_config
 from paths import STATE_ROOT
 
 SITE = STATE_ROOT / "site"
@@ -110,7 +111,7 @@ def _page(cards_html: str, chips_html: str, count: int,
             'Curated, user-facing notes — one per shipped version, authored not auto-derived.')
     body = f'''<div class="rn">
   <header class="rn-head">
-    <div class="eyebrow-line"><span class="dot"></span>team.convivy.com / products / release notes</div>
+    <div class="eyebrow-line"><span class="dot"></span>{escape(site_config.address_or_name())} / products / release notes</div>
     <h1>Release notes</h1>
     <p class="lede">{lede}</p>
     <div class="chips" id="chips">{chips_html}</div>

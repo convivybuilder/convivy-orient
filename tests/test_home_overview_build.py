@@ -25,6 +25,7 @@ import design_system as ds
 import library_client
 import library_fake
 import overview_build
+import site_config
 from models import utcnow
 
 
@@ -401,6 +402,27 @@ def test_live_html_full_does_not_raise():
 def test_live_html_contractor_does_not_raise():
     html = home_build.live_html("contractor", "maya@acme.example · contractor view")
     assert html and "<html" in html.lower()
+
+
+def test_full_home_footer_defaults_to_orient_substrate_with_no_address():
+    html = home_build.live_html("full", "operator@example.com · full team view")
+    assert "<span>Orient substrate</span>" in html
+
+
+def test_full_home_footer_shows_configured_name_and_address(tmp_path, monkeypatch):
+    cfgfile = tmp_path / "site.json"
+    cfgfile.write_text(json.dumps({"name": "Acme", "address": "team.example.com"}))
+    monkeypatch.setattr(site_config, "CONFIG", cfgfile)
+    html = home_build.live_html("full", "operator@example.com · full team view")
+    assert "<span>Acme substrate · team.example.com</span>" in html
+
+
+def test_contractor_home_footer_shows_configured_name_and_address(tmp_path, monkeypatch):
+    cfgfile = tmp_path / "site.json"
+    cfgfile.write_text(json.dumps({"name": "Acme", "address": "team.example.com"}))
+    monkeypatch.setattr(site_config, "CONFIG", cfgfile)
+    html = home_build.live_html("contractor", "maya@acme.example · contractor view")
+    assert "<span>Acme · team.example.com</span>" in html
 
 
 def test_overview_live_html_does_not_raise():

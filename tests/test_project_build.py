@@ -1091,6 +1091,19 @@ def test_epics_section_renders_open_epics_with_maturity(monkeypatch):
     assert 'href="/engineering/issues/issue_epic_2"' in html
 
 
+def test_epics_section_leaves_a_declined_epic_out_of_open_epics(monkeypatch):
+    """A declined epic keeps state `open` in the Library, so the page reads
+    its maturity: it is neither listed nor counted as open (CQ·210)."""
+    library_fake.patch(monkeypatch)
+    _seed_epic(id="issue_epic_1", title="Approved epic", maturity="approved")
+    _seed_epic(id="issue_epic_2", title="Declined epic", maturity="declined")
+    _stub_fetch(monkeypatch)
+    html = p.detail_html("alpha", frozenset({"*"}), True)
+    assert "Approved epic" in html
+    assert "Declined epic" not in html
+    assert "1 open" in html
+
+
 def test_epics_section_renders_unset_maturity_badge(monkeypatch):
     library_fake.patch(monkeypatch)
     _seed_epic(id="issue_epic_1", title="No maturity", maturity=None)
@@ -2871,3 +2884,27 @@ def test_marketing_docs_sort_numbers_by_value():
     titles = ["about 11 months", "30 days", "about 6 months", "about 18 months"]
     assert sorted(titles, key=p._natural_key) == [
         "30 days", "about 6 months", "about 11 months", "about 18 months"]
+
+
+def test_the_index_strips_a_black_box_crews_spend_and_names_the_group(tmp_path, monkeypatch):
+    """The /projects index lists several projects side by side, so a
+    black-box crew's runs leave its own spend cell (CQ·213): a public crew
+    marked `reporting: "black-box"` reads "in the black-box total" rather
+    than its dollar figure or "no runs", and a plain crew keeps its own."""
+    registry = tmp_path / "projects.json"
+    registry.write_text(json.dumps({
+        "alpha": _unit(repos=["alpha"], display="Alpha"),
+        "asky": {**_unit(repos=["asky"], display="Asky"), "reporting": "black-box"},
+    }))
+    monkeypatch.setenv("PROJECTS_JSON", str(registry))
+    monkeypatch.setattr(p.waypoints, "fetch_courses", lambda: [])
+    monkeypatch.setattr(p.merge_queue_build, "cached_open_prs", lambda: [])
+    monkeypatch.setattr(p.chart_house_build, "_merge_counts_by_repo", lambda: {})
+    monkeypatch.setattr(library_client, "list_live_sessions", lambda: library_client.LiveSessionsResult(
+        sessions=[], available=True, reason=None, generated_at=None))
+    monkeypatch.setattr(p.chart_house_build, "_cost_rollup", lambda: {
+        "alpha": {"cost_usd": 3.0, "runs": 1}, "asky": {"cost_usd": 7.5, "runs": 2}})
+    html = p.live_html(frozenset({"*"}), True)
+    assert "$3.00" in html
+    assert "$7.50" not in html
+    assert "in the black-box total" in html

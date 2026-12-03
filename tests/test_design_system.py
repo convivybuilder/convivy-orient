@@ -415,7 +415,7 @@ var historyStub = {
   forward: function() {},
 };
 
-var locationStub = { href: 'https://team.convivy.com/reference/arch-log', hash: '' };
+var locationStub = { href: 'https://team.example.com/reference/arch-log', hash: '' };
 
 var sandbox = {
   document: documentStub,

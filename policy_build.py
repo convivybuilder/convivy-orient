@@ -40,6 +40,19 @@ Full-tier only (server.py gates /engineering/policy); a contractor gets 404.
 see authz.py) is the real wall on the write — putting a SECOND, weaker copy of
 that gate here would protect nothing a full page-load already exposes and
 would only give a reviewer two places to check instead of one.
+
+`_read_dirs_html` (CQ·211, issue_01M8CHG5M26XAYPH4B1828B537) adds a fourth
+section for the same (agent, crew) pair: the extra sandbox read directories
+on file, with an add form and a remove control per row, posting straight to
+`PUT`/`DELETE /api/policy/read-dirs`. Read through `library_client.list_read_dirs`
+(`GET /policy/read-dirs`, narrowed by agent and crew) rather than by raising
+`resolve_policy` to protocol 1.5 for its own `extra_read_dirs` field — the
+grant is a property of the (agent, crew) pair alone, resolve's own triple
+needs a model this section has no use for, and leaving `resolve_policy` at
+its current protocol keeps every other caller's contract unchanged. Gated by
+the same cosmetic `data-can-policy-write` token as `_write_form_html`, and
+for the same reason: full-tier only, like the rest of this page, with the
+real wall at `policy_api.py`.
 """
 from __future__ import annotations
 
@@ -50,6 +63,7 @@ import design_system as ds
 import library_client
 import model_ids
 import roster_build
+import site_config
 
 _SCOPE_NOTE = (
     "This looks up ONE agent/crew/model combination at a time — the Library "
@@ -321,11 +335,118 @@ _WRITE_JS = r"""
 """
 
 
+def _read_dir_row_html(grant: library_client.ExtraReadDir) -> str:
+    granted_by = f' — granted by {escape(grant.created_by)}' if grant.created_by else ""
+    return (
+        f'<div class="pol-rd-row">'
+        f'<span class="pol-rd-path">{escape(grant.path)}</span>'
+        f'<span class="pol-rd-meta">{granted_by}</span>'
+        f'<button type="button" class="pol-rd-remove" '
+        f'data-path="{escape(grant.path, quote=True)}">Remove</button>'
+        f'</div>'
+    )
+
+
+def _read_dirs_html(agent: str, crew: str, grants: list[library_client.ExtraReadDir]) -> str:
+    """The extra sandbox read-dir grants for THIS (agent, crew) pair (CQ·211,
+    issue_01M8CHG5M26XAYPH4B1828B537) — the list, an add form and a remove
+    control per row, posting straight to `PUT`/`DELETE /api/policy/read-dirs`.
+
+    **Gated by the SAME cosmetic `data-can-policy-write` token as
+    `_write_form_html`, for the same reason**: the item's own wording is "an
+    authorized person" views, adds and removes these, matching how this page
+    already shows or hides its policy write form. Cosmetic here too —
+    `policy_api.py`'s own gate (human, CSRF, `policy_write` scoped to `crew`)
+    is the wall regardless of what this attribute says.
+
+    `agent`/`crew` travel as data attributes, matching `_write_form_html`'s
+    own convention, and are read by the script below rather than re-typed."""
+    rows = ("".join(_read_dir_row_html(g) for g in grants) if grants else
+           ds.empty_state(f'No extra read directories granted for agent="{agent}" '
+                          f'crew="{crew}".'))
+    return (
+        f'<section class="pol-rd" id="polReadDirs" data-can-policy-write="__CAN_POLICY_WRITE__" '
+        f'data-agent="{escape(agent, quote=True)}" data-crew="{escape(crew, quote=True)}">'
+        f'<h2>Extra read directories</h2>'
+        f'<p class="pol-rd-note">Directories a worker dispatched for this agent/crew pair '
+        f'may read outside its own crew home, one grant at a time.</p>'
+        f'<div class="pol-rd-list" id="polReadDirsList">{rows}</div>'
+        f'<div class="pol-rd-add">'
+        f'<label>Path<br><input type="text" id="polReadDirPath" '
+        f'placeholder="/srv/name/archive"></label>'
+        f'<button type="button" id="polReadDirAddBtn">Grant</button>'
+        f'</div>'
+        f'<div class="pol-rd-note-msg" id="polReadDirNote" hidden></div>'
+        f'</section>'
+        f'<script>{_READ_DIRS_JS}</script>'
+    )
+
+
+_READ_DIRS_JS = r"""
+(function() {
+  const section = document.getElementById("polReadDirs");
+  if (!section || section.dataset.canPolicyWrite !== "true") return;
+  const list = document.getElementById("polReadDirsList");
+  const pathInput = document.getElementById("polReadDirPath");
+  const addBtn = document.getElementById("polReadDirAddBtn");
+  const note = document.getElementById("polReadDirNote");
+
+  function setNote(cls, text) {
+    note.className = "pol-rd-note-msg " + cls;
+    note.textContent = text;
+    note.hidden = false;
+  }
+
+  function call(method, path, btn) {
+    btn.disabled = true;
+    return fetch("/api/policy/read-dirs", {
+      method: method, credentials: "same-origin",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        agent: section.dataset.agent, crew: section.dataset.crew, path: path,
+      }),
+    }).then(function(r) {
+      return r.json().catch(function() { return {}; }).then(function(j) {
+        if (!r.ok) throw new Error((j && j.error) || ("HTTP " + r.status));
+        return j;
+      });
+    }).then(function() {
+      setNote("ok", "Saved. Reloading…");
+      window.location.reload();
+    }).catch(function(err) {
+      setNote("err", "Couldn't save: " + err.message);
+    }).finally(function() { btn.disabled = false; });
+  }
+
+  addBtn.addEventListener("click", function() {
+    const path = pathInput.value.trim();
+    if (!path) { setNote("err", "Path is required."); return; }
+    call("PUT", path, addBtn);
+  });
+
+  list.addEventListener("click", function(ev) {
+    const btn = ev.target.closest(".pol-rd-remove");
+    if (!btn) return;
+    call("DELETE", btn.dataset.path, btn);
+  });
+})();
+"""
+
+
 def _result_html(agent: str, crew: str, model: str, crews: list[str] | None,
-                 whole_fleet: bool = True) -> str:
+                 whole_fleet: bool = True, can_write_policy: bool = False) -> str:
     """The resolution for one triple, and the write form under it. The write
     form's "every public crew" box names every crew in the registry, so a
-    scoped viewer is given the form without it (E19·4)."""
+    scoped viewer is given the form without it (E19·4).
+
+    The read-dir grants section is rendered only when `can_write_policy`,
+    which server.py computes from the viewer's role before rendering, and
+    otherwise the Library is not asked for the grants at all. Hiding it with
+    CSS would still put each grant's path and granter in the page source,
+    and the Library restricts `GET /policy/read-dirs` to the write gate
+    because those rows name every agent granted a filesystem read."""
+    read_dirs = (_read_dirs_html(agent, crew, library_client.list_read_dirs(agent=agent, crew=crew))
+                 if can_write_policy else "")
     resolution = library_client.resolve_policy(agent, crew, model)
     rows = _policy_rows(resolution)
     if not resolution.explicit:
@@ -359,12 +480,13 @@ def _result_html(agent: str, crew: str, model: str, crews: list[str] | None,
         f'"{escape(resolution.default)}". Read from the Library for this '
         f'request only — policy version {resolution.version}, never cached.</p>'
         f'{_write_form_html(agent, crew, model, crews if whole_fleet else None)}'
+        f'{read_dirs}'
         f'</div>'
     )
 
 
 def live_html(query: dict | None = None, scope: frozenset[str] = frozenset(),
-              whole_fleet: bool = True) -> str:
+              whole_fleet: bool = True, can_write_policy: bool = False) -> str:
     """Render /engineering/policy for the agent/crew/model in `query` (the
     raw `dict(request.query_params)` server.py passes, matching
     `crews_build.runs_html`'s own signature). Raises whatever
@@ -404,18 +526,37 @@ def live_html(query: dict | None = None, scope: frozenset[str] = frozenset(),
         crews: list[str] | None = crew_registry.public_crews()
     except crew_registry.RegistryUnavailable:
         crews = None
+    # The crew SUGGESTIONS also name private crews, but only for a whole-fleet
+    # policy writer (CQ·217), who may already grant one a read directory and
+    # whom nothing else on the plane hides them from. `crews` itself stays
+    # public-only: it also backs the write form's "every public crew" box.
+    suggested_crews = crews
+    if crews is not None and can_write_policy and whole_fleet:
+        try:
+            suggested_crews = sorted(set(crews) | set(crew_registry.private_crews()))
+        except crew_registry.RegistryUnavailable:
+            suggested_crews = crews
 
-    if (agent and crew and model and not whole_fleet
+    if (agent and crew and not whole_fleet
             and crew not in crew_registry.crews_in_scope(scope)):
         content = ds.empty_state(
             f'No crew "{crew}" in your projects. This lookup answers only for '
             f'the crews of the projects you have access to.')
+    elif agent and crew and not model and can_write_policy:
+        # A read-dir grant is keyed on (agent, crew) alone (CQ·217): the
+        # operator typed both, left the model empty, and was shown only
+        # "enter a model", with the grants never rendered.
+        content = (
+            ds.empty_state("Add a model to see what's denied for this agent and crew. "
+                           "The read-directory grants below do not depend on the model.")
+            + _read_dirs_html(agent, crew,
+                              library_client.list_read_dirs(agent=agent, crew=crew)))
     elif agent and crew and model and table is None:
         content = ds.empty_state(
             "The model list is unavailable (agentctl models gave no usable "
             "answer), so this lookup cannot be keyed the way a dispatch keys it.")
     elif agent and crew and model:
-        content = _result_html(agent, crew, model, crews, whole_fleet)
+        content = _result_html(agent, crew, model, crews, whole_fleet, can_write_policy)
     else:
         content = ds.empty_state(
             "Enter an agent, crew and model above to see what's denied for "
@@ -423,13 +564,13 @@ def live_html(query: dict | None = None, scope: frozenset[str] = frozenset(),
 
     body = f'''<div class="pol">
   <header class="pol-head">
-    <div class="eyebrow-line"><span class="dot"></span>team.convivy.com / engineering / policy</div>
+    <div class="eyebrow-line"><span class="dot"></span>{escape(site_config.address_or_name())} / engineering / policy</div>
     <h1>Tool policy</h1>
     <p class="lede">What an agent/crew/model combination is denied right now, read live from the Library.</p>
     <p class="scope-note">{escape(_SCOPE_NOTE)}</p>
   </header>
   <div class="wrap">
-    {_form_html(agent, crew, model, table, crews, scope, whole_fleet)}
+    {_form_html(agent, crew, model, table, suggested_crews, scope, whole_fleet)}
     {content}
   </div>
 </div>'''
@@ -502,4 +643,39 @@ _CSS = r"""
 .pol-write-note { margin-top: 10px; font-size: 12.5px; }
 .pol-write-note.ok { color: var(--ok); }
 .pol-write-note.err { color: var(--err); }
+.pol-rd {
+  margin-top: 20px; padding-top: 18px; border-top: 1px solid var(--line);
+}
+.pol-rd[data-can-policy-write="false"] { display: none; }
+.pol-rd h2 { font-size: 13px; font-weight: 700; color: var(--ink-3);
+  text-transform: uppercase; letter-spacing: .03em; margin: 0 0 8px; }
+.pol-rd-note { color: var(--ink-3); font-size: 12.5px; margin: 0 0 12px; }
+.pol-rd-list { border: 1px solid var(--line); border-radius: 10px; overflow: hidden; margin-bottom: 14px; }
+.pol-rd-row {
+  display: flex; align-items: center; gap: 10px; padding: 9px 14px;
+  border-bottom: 1px solid var(--line); font-size: 13px;
+}
+.pol-rd-row:last-child { border-bottom: none; }
+.pol-rd-path { font-family: var(--mono); color: var(--ink); flex: 1; }
+.pol-rd-meta { color: var(--ink-3); font-size: 12px; }
+.pol-rd-remove {
+  font-family: var(--sans); font-size: 12px; font-weight: 600; color: var(--err);
+  background: var(--err-wash); border: none; border-radius: 6px; padding: 5px 10px;
+  cursor: pointer;
+}
+.pol-rd-add { display: flex; flex-wrap: wrap; gap: 14px; align-items: flex-end; }
+.pol-rd-add label { font-size: 12px; color: var(--ink-3); font-weight: 600; }
+.pol-rd-add input {
+  display: block; margin-top: 4px; font-family: var(--mono); font-size: 13px;
+  color: var(--ink); background: var(--bg); border: 1px solid var(--line);
+  border-radius: 7px; padding: 7px 9px; min-width: 260px;
+}
+.pol-rd-add button {
+  font-family: var(--sans); font-size: 13px; font-weight: 600; color: var(--bg);
+  background: var(--ink); border: none; border-radius: 7px; padding: 8px 16px;
+  cursor: pointer;
+}
+.pol-rd-note-msg { margin-top: 10px; font-size: 12.5px; }
+.pol-rd-note-msg.ok { color: var(--ok); }
+.pol-rd-note-msg.err { color: var(--err); }
 """

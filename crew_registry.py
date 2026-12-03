@@ -386,6 +386,47 @@ def public_crews() -> list[str]:
     return sorted(crews)
 
 
+def private_crews() -> list[str]:
+    """Sorted, distinct crew keys of every active private registry unit:
+    `public_crews()`'s complement among active units. A caller offers these
+    only to a viewer already entitled to every crew (CQ·217: a whole-fleet
+    policy writer granting a private crew's agent a read directory), never
+    in a list anyone else sees."""
+    crews: set[str] = set()
+    for unit in units().values():
+        if unit.get("private") is not True or unit.get("lifecycle") != "active":
+            continue
+        crew = unit.get("crew")
+        if isinstance(crew, str) and crew.strip():
+            crews.add(crew.strip())
+    return sorted(crews)
+
+
+def black_box_cost_keys() -> frozenset[str]:
+    """Every cost-ledger key a black-box unit's runs can be recorded under
+    (the operator's 2026-11-27 ruling): a unit whose own `private` field is
+    `True`, or whose own `reporting` field is exactly `"black-box"` — any
+    other `reporting` value, or none, has no effect here.
+
+    A run's `FinishedRun.product` is sometimes the unit's own slug and
+    sometimes a repo name instead (`_cost_aliases`' own "NAMING MISMATCH"
+    case in `chart_house_build`), so this names every candidate the same way
+    that function's aliasing does: the unit's own slug, every repo in its
+    `repos`, and its own `display` when it has one. Raises
+    `RegistryUnavailable` like `units()`."""
+    out: set[str] = set()
+    for slug, unit in units().items():
+        if not (unit.get("private") is True or unit.get("reporting") == "black-box"):
+            continue
+        out.add(slug)
+        out.update(repo for repo in (unit.get("repos") or ())
+                   if isinstance(repo, str) and repo.strip())
+        display = unit.get("display")
+        if isinstance(display, str) and display.strip():
+            out.add(display)
+    return frozenset(out)
+
+
 def covers_every_project(scope: frozenset[str]) -> bool:
     """Whether `scope` holds every project in the registry, `_`-prefixed keys
     (`_meta`, `_products`, `_scopes`) excluded and private units included.

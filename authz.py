@@ -91,7 +91,20 @@ ROLE_CAPS: dict[str, frozenset[str]] = {
                              # matching item_model and alerts_policy_write: a cap is what
                              # ends a run or refuses one at checkout, and nothing names a
                              # request to widen that past the operator.
-                             "ledger_caps_write"}),
+                             "ledger_caps_write",
+                             # setting or clearing the model a roster agent runs on
+                             # EVERYWHERE (CQ·158, library/specs/
+                             # operator-model-settings-at-checkout). Admin-only: the
+                             # Library itself reserves this write to a global
+                             # administrator (`acting_human_not_administrator`), so a
+                             # role narrower than admin would hold a capability the
+                             # Library refuses anyway. No product dimension — see
+                             # NON_SCOPED_ACTIONS below — so the ROUTE also checks the
+                             # viewer's Library-resolved scope covers every registry
+                             # project (`crew_registry.covers_every_project`), the same
+                             # "global administrator" rule server.py's own page gate
+                             # applies.
+                             "agent_model"}),
     "member":     frozenset({"read", "create", "consume", "comment", "decide",
                              "signal_read", "signal_write", "signal_customer",
                              "room_request", "blog_write", "kb_write"}),
@@ -278,6 +291,18 @@ ACTION_CAP: dict[str, str] = {
     # one project (the ledger's `scope_id`), so a human scoped to one product
     # must not set another's caps.
     "ledger.caps_write": "ledger_caps_write",
+    # Setting or clearing the model a roster agent runs on everywhere
+    # (CQ·158, library/specs/operator-model-settings-at-checkout). Its own
+    # capability, admin-only, matching item_model/ledger_caps_write's own
+    # reasoning: a distinct Library write the operator may want to grant or
+    # withhold on its own terms. No product dimension to scope it to — an
+    # agent-wide setting names no project — so this is also in
+    # NON_SCOPED_ACTIONS below; the ROUTE itself additionally requires the
+    # viewer's Library-resolved scope to cover every registry project
+    # (`crew_registry.covers_every_project`), because holding the
+    # capability says nothing about how much of the fleet a scoped admin
+    # may see, and this write reaches every project's agents at once.
+    "agent.model": "agent_model",
 }
 
 # Same derivation for the /signals capture form's __CAN_CAPTURE__ toggle: a role
@@ -377,6 +402,14 @@ NON_SCOPED_ACTIONS: frozenset[str] = frozenset({
     # A dashboard alert threshold is a site-wide setting like blog.write/
     # kb.write — no convivy-product to scope it to.
     "alerts.write",
+    # An agent-wide model setting (CQ·158) names an agent, not a product —
+    # no convivy-product to scope it to, matching alerts.write's own
+    # reasoning. The route's additional whole-fleet-scope requirement is
+    # not expressed here; `in_scope`/`authorize` answer only "does this
+    # identity's capability reach a product", and None answers that for
+    # every NON_SCOPED_ACTIONS member regardless of how wide "*" actually
+    # is — the route checks the extra width itself.
+    "agent.model",
 })
 
 
@@ -498,11 +531,12 @@ def system_identity(name: str, products: frozenset[str]) -> Identity:
     grants rather than as something that happens.** It was granted for the
     Gmail capture, which set privacy_class="customer" on every row it wrote;
     that job retired on 2026-09-16 when the operator moved capture to the Signals
-    product. The last system-kind job, deploy_watch.py, posted
-    `deploy_failure` signals on the capture token; it retired 2026-11-18
-    (CQ·203), leaving no system-kind job running today. The grant is left in
-    place because removing a capability is a separate decision from retiring
-    its last consumer; whoever takes that decision should start here.
+    product. `deploy_watch.py` is the only system-kind job left, posting
+    `deploy_failure` signals on the capture token now that the GitHub capture
+    has retired to the Keel (CQ·111). It sets no privacy_class (its rows
+    default to internal, signal_capture_api.py) and reads no signals. The grant is left in place because
+    removing a capability is a separate decision from retiring its one
+    consumer; whoever takes that decision should start here.
 
     Still never decide (_effective_role pins kind=system → role=system). Grant
     this kind only to tokens for our own launchd jobs, never to a coding

@@ -620,3 +620,216 @@ def test_a_registry_with_no_public_crew_writes_nothing_and_says_so(
     assert r.status_code == 200, r.text
     assert r.json()["crews"] == []
     assert written == []
+
+
+# --- PUT/DELETE /api/policy/read-dirs (CQ·211, issue_01M8CHG5M26XAYPH4B1828B537) --
+#
+# Exactly `POST /policy`'s own gate, so every failure shape above is tested
+# again here, parametrized over both verbs where the check does not care
+# which one it is guarding.
+
+
+def _rd_body(**over):
+    base = {"agent": "scout", "crew": "alpha", "path": "/srv/archive/box-0"}
+    base.update(over)
+    return base
+
+
+def _call_rd(client, method, headers, **fields):
+    body = _rd_body(**fields)
+    if method == "PUT":
+        return client.put("/api/policy/read-dirs", json=body, headers=headers)
+    return client.request("DELETE", "/api/policy/read-dirs", json=body, headers=headers)
+
+
+@pytest.mark.parametrize("method", ["PUT", "DELETE"])
+def test_read_dirs_unauthenticated_is_401(client, method):
+    r = _call_rd(client, method, {})
+    assert r.status_code == 401
+
+
+@pytest.mark.parametrize("method", ["PUT", "DELETE"])
+def test_read_dirs_an_agent_identity_is_refused_even_holding_every_other_capability(
+        client, monkeypatch, method):
+    every_cap = frozenset().union(*authz.ROLE_CAPS.values()) | {"policy_write"}
+    monkeypatch.setitem(authz.ROLE_CAPS, "agent", every_cap)
+    r = _call_rd(client, method, _agent())
+    assert r.status_code == 403, r.text
+    assert "human" in r.json()["error"]
+
+
+@pytest.mark.parametrize("method", ["PUT", "DELETE"])
+def test_read_dirs_without_origin_is_refused(client, monkeypatch, method):
+    _grant_policy_write(monkeypatch)
+    r = _call_rd(client, method, {srv.EMAIL_HEADER: "scoped@example.com"})  # no Origin
+    assert r.status_code == 403
+    assert "csrf" in r.json()["error"]
+
+
+@pytest.mark.parametrize("role", ["member", "contractor"])
+@pytest.mark.parametrize("method", ["PUT", "DELETE"])
+def test_read_dirs_a_viewer_lacking_policy_write_gets_a_plain_404(
+        client, method, role):
+    """A member or a contractor — neither holds `policy_write` in the
+    shipped `authz.ROLE_CAPS` — gets the same 404 `POST /policy` answers a
+    role without the capability: not even told the route exists."""
+    roles = json.loads(authz.ROLES.read_text())
+    roles[f"{role}@example.com"] = {"role": role, "products": ["*"]}
+    authz.ROLES.write_text(json.dumps(roles))
+    r = _call_rd(client, method, _human(f"{role}@example.com"))
+    assert r.status_code == 404, r.text
+
+
+@pytest.mark.parametrize("method", ["PUT", "DELETE"])
+def test_read_dirs_a_product_scoped_writer_is_refused_outside_its_scope(
+        client, monkeypatch, method):
+    _grant_policy_write(monkeypatch)
+    monkeypatch.setattr(library_client, "add_read_dir", lambda **kw: {**kw, "version": 1})
+    monkeypatch.setattr(library_client, "remove_read_dir", lambda **kw: {**kw, "version": 1})
+
+    ok = _call_rd(client, method, _human("scoped@example.com"), crew="alpha")
+    assert ok.status_code == 200, ok.text
+
+    out_of_scope = _call_rd(client, method, _human("scoped@example.com"), crew="beta")
+    assert out_of_scope.status_code == 404, out_of_scope.text
+
+
+@pytest.mark.parametrize("method", ["PUT", "DELETE"])
+def test_read_dirs_caller_supplied_acting_human_is_refused(client, monkeypatch, method):
+    _grant_policy_write(monkeypatch)
+    r = _call_rd(client, method, _human("scoped@example.com"),
+                acting_human="operator@example.com")
+    assert r.status_code == 400, r.text
+    assert "acting_human" in r.json()["error"]
+
+
+@pytest.mark.parametrize("method", ["PUT", "DELETE"])
+@pytest.mark.parametrize("field", ["agent", "crew"])
+def test_read_dirs_a_non_string_field_is_rejected(client, monkeypatch, method, field):
+    _grant_policy_write(monkeypatch)
+
+    def must_not_be_called(**kw):
+        raise AssertionError("must not reach the Library with an unvalidated field")
+
+    monkeypatch.setattr(library_client, "add_read_dir", must_not_be_called)
+    monkeypatch.setattr(library_client, "remove_read_dir", must_not_be_called)
+    r = _call_rd(client, method, _human("scoped@example.com"), **{field: 12345})
+    assert r.status_code == 400, r.text
+    assert field in r.json()["error"]
+
+
+@pytest.mark.parametrize("method", ["PUT", "DELETE"])
+def test_read_dirs_a_relative_path_is_refused_with_no_library_call(
+        client, monkeypatch, method):
+    _grant_policy_write(monkeypatch)
+
+    def must_not_be_called(**kw):
+        raise AssertionError("must not reach the Library with a relative path")
+
+    monkeypatch.setattr(library_client, "add_read_dir", must_not_be_called)
+    monkeypatch.setattr(library_client, "remove_read_dir", must_not_be_called)
+    r = _call_rd(client, method, _human("scoped@example.com"), path="relative/box")
+    assert r.status_code == 400, r.text
+    assert "absolute" in r.json()["error"]
+
+
+def test_add_read_dir_succeeds_for_an_admin_in_scope(client, monkeypatch):
+    seen = {}
+
+    def fake_add(**kw):
+        seen.update(kw)
+        return {**kw, "created_by": "operator@example.com",
+                "created_at": "2026-11-01T00:00:00Z", "version": 2}
+
+    monkeypatch.setattr(library_client, "add_read_dir", fake_add)
+    r = _call_rd(client, "PUT", _human("operator@example.com"))
+    assert r.status_code == 200, r.text
+    assert seen["acting_human"] == "operator@example.com"
+    assert r.json()["path"] == "/srv/archive/box-0"
+    assert r.json()["version"] == 2
+
+
+def test_add_read_dir_succeeds_for_a_role_granted_policy_write(client, monkeypatch):
+    _grant_policy_write(monkeypatch)
+    monkeypatch.setattr(library_client, "add_read_dir",
+                        lambda **kw: {**kw, "version": 1})
+    r = _call_rd(client, "PUT", _human("scoped@example.com"))
+    assert r.status_code == 200, r.text
+
+
+def test_remove_read_dir_succeeds_for_an_admin_in_scope(client, monkeypatch):
+    seen = {}
+
+    def fake_remove(**kw):
+        seen.update(kw)
+        return {**kw, "version": 3}
+
+    monkeypatch.setattr(library_client, "remove_read_dir", fake_remove)
+    r = _call_rd(client, "DELETE", _human("operator@example.com"))
+    assert r.status_code == 200, r.text
+    assert seen["acting_human"] == "operator@example.com"
+    assert r.json()["version"] == 3
+
+
+def test_remove_read_dir_404_when_no_such_grant(client, monkeypatch):
+    _grant_policy_write(monkeypatch)
+    monkeypatch.setattr(library_client, "remove_read_dir", lambda **kw: None)
+    r = _call_rd(client, "DELETE", _human("scoped@example.com"))
+    assert r.status_code == 404, r.text
+    assert r.json()["error"] == "no such grant"
+
+
+def test_add_read_dir_library_400_carries_the_librarys_rule_message(client, monkeypatch):
+    _grant_policy_write(monkeypatch)
+
+    def refuse(**kw):
+        raise library_client.ReadDirRefused(400, "path must have at least three components")
+
+    monkeypatch.setattr(library_client, "add_read_dir", refuse)
+    r = _call_rd(client, "PUT", _human("scoped@example.com"))
+    assert r.status_code == 400, r.text
+    assert r.json()["error"] == "path must have at least three components"
+
+
+def test_remove_read_dir_library_400_carries_the_librarys_rule_message(client, monkeypatch):
+    _grant_policy_write(monkeypatch)
+
+    def refuse(**kw):
+        raise library_client.ReadDirRefused(400, "path is relative")
+
+    monkeypatch.setattr(library_client, "remove_read_dir", refuse)
+    r = _call_rd(client, "DELETE", _human("scoped@example.com"))
+    assert r.status_code == 400, r.text
+    assert r.json()["error"] == "path is relative"
+
+
+def test_add_read_dir_403_from_the_library_is_a_deployment_fault(client, monkeypatch):
+    """Every Orient-side gate has already passed, so a 403 here means the
+    Library rejected Orient's own approved-client credential — never the
+    caller's fault, matching `POST /policy`'s own translation."""
+    def refuse(**kw):
+        raise urllib.error.HTTPError(None, 403, "forbidden", None, None)
+
+    _grant_policy_write(monkeypatch)
+    monkeypatch.setattr(library_client, "add_read_dir", refuse)
+    r = _call_rd(client, "PUT", _human("scoped@example.com"))
+    assert r.status_code == 502, r.text
+    assert "approved-client" in r.json()["error"]
+
+
+def test_add_read_dir_outage_is_502(client, monkeypatch):
+    _grant_policy_write(monkeypatch)
+    monkeypatch.setattr(
+        library_client, "add_read_dir",
+        lambda **kw: (_ for _ in ()).throw(TimeoutError("no route to host")))
+    r = _call_rd(client, "PUT", _human("scoped@example.com"))
+    assert r.status_code == 502, r.text
+
+
+def test_remove_read_dir_outage_is_502(client, monkeypatch):
+    _grant_policy_write(monkeypatch)
+    monkeypatch.setattr(
+        library_client, "remove_read_dir",
+        lambda **kw: (_ for _ in ()).throw(TimeoutError("no route to host")))
+    r = _call_rd(client, "DELETE", _human("scoped@example.com"))
+    assert r.status_code == 502, r.text

@@ -7,6 +7,7 @@ unescaped sink is a stored-XSS hole fed by anyone who can comment on a PR.
 from __future__ import annotations
 
 import datetime as dt
+import json
 import re
 
 import pytest
@@ -14,6 +15,7 @@ import pytest
 import control_db
 import library_fake
 import signals_build
+import site_config
 
 
 @pytest.fixture
@@ -45,17 +47,20 @@ def test_empty_db_renders_empty_state(db):
     assert "— embedded" in html   # total=0 → the division-guard branch, not 0%
 
 
-def test_breadcrumb_and_title_read_archives_not_signals(db):
+def test_breadcrumb_and_title_read_archives_not_signals(db, tmp_path, monkeypatch):
     # Round 2 of the /signals→/archives rename (issue_01M1A678RA8CVDNNMZC6777NNA):
     # the nav entry, subnav and route all agreed on "Archives" already, but the
     # page body's own breadcrumb and <title> still said "signals"/"Signals" —
     # the same nav/copy contradiction the rename PR exists to remove, just
     # moved one layer down (reviewer, convivy-orient#259 round 2). Nothing
     # asserted either string before this test.
+    cfgfile = tmp_path / "site.json"
+    cfgfile.write_text(json.dumps({"address": "team.example.com"}))
+    monkeypatch.setattr(site_config, "CONFIG", cfgfile)
     html = signals_build.live_html(frozenset(), True)
-    assert "team.convivy.com / archives" in html
+    assert "team.example.com / archives" in html
     assert "<title>Archives · Orient · Convivy Builder</title>" in html
-    assert "team.convivy.com / signals" not in html
+    assert "team.example.com / signals" not in html
     assert "<title>Signals" not in html
 
 

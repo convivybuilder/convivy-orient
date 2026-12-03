@@ -117,6 +117,11 @@ def test_roles_resolves_through_config_root():
     assert authz.ROLES == paths.CONFIG_ROOT / "roles.json"
 
 
+def test_site_config_resolves_through_config_root():
+    import site_config
+    assert site_config.CONFIG == paths.CONFIG_ROOT / "site.json"
+
+
 def test_concierge_config_resolves_through_config_root_by_default():
     """A fresh interpreter, so this does not leave `concierge` reloaded with
     changed module state for tests later in the session (test_room_concierge.py

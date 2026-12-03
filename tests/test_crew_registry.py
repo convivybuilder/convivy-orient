@@ -60,6 +60,49 @@ def test_a_missing_registry_is_unavailable(tmp_path, monkeypatch):
         crew_registry.public_crews()
 
 
+# --- black_box_cost_keys (CQ·213, the operator's 2026-11-27 ruling) ---------
+
+
+def test_black_box_cost_keys_includes_a_private_units_slug_repos_and_display(
+        tmp_path, monkeypatch):
+    _registry(tmp_path, monkeypatch, {
+        "kappa": {"display": "Kappa", "private": True, "repos": ["kappa-infra"]},
+        "alpha": {"display": "Alpha", "repos": ["alpha"]},
+    })
+    assert crew_registry.black_box_cost_keys() == {"kappa", "kappa-infra", "Kappa"}
+
+
+def test_black_box_cost_keys_includes_a_reporting_black_box_unit(tmp_path, monkeypatch):
+    """A unit that cannot be marked `private` (it would strip connectors it
+    needs) still joins the group through its own `reporting` field."""
+    _registry(tmp_path, monkeypatch, {
+        "ask": {"display": "Ask", "reporting": "black-box", "repos": ["ask"]},
+        "alpha": {"display": "Alpha", "repos": ["alpha"]},
+    })
+    assert crew_registry.black_box_cost_keys() == {"ask", "Ask"}
+
+
+def test_black_box_cost_keys_ignores_excluded_and_unknown_reporting_values(
+        tmp_path, monkeypatch):
+    _registry(tmp_path, monkeypatch, {
+        "velocity-only": {"display": "Velocity Only", "reporting": "excluded"},
+        "typo": {"display": "Typo", "reporting": "blackbox"},
+        "plain": {"display": "Plain"},
+    })
+    assert crew_registry.black_box_cost_keys() == frozenset()
+
+
+def test_black_box_cost_keys_is_empty_with_no_matching_unit(tmp_path, monkeypatch):
+    _registry(tmp_path, monkeypatch, {"alpha": {"display": "Alpha", "repos": ["alpha"]}})
+    assert crew_registry.black_box_cost_keys() == frozenset()
+
+
+def test_a_missing_registry_raises_for_black_box_cost_keys(tmp_path, monkeypatch):
+    monkeypatch.setenv("PROJECTS_JSON", str(tmp_path / "absent.json"))
+    with pytest.raises(crew_registry.RegistryUnavailable):
+        crew_registry.black_box_cost_keys()
+
+
 def test_a_scope_holding_every_project_covers_the_registry(tmp_path, monkeypatch):
     """`_`-prefixed keys are not projects, and a private unit is one."""
     _registry(tmp_path, monkeypatch, {"alpha": {"crew": "a"},

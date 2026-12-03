@@ -82,8 +82,8 @@ _PAGE_CSS = """
 # WHERE A PUBLISHED POST ACTUALLY LIVES. It moved with the corpus: publish now
 # writes Orient's own store and pushes it to `convivy/swabbys-journal`, which
 # Swabby's Journal renders at convivybuilder.org/journal, so nothing writes
-# `lab.convivy.com` for a post published here any more and that host is being
-# switched off (issue_01M0N650ZJHPQYPF54HD22RJEH).
+# to the old lab host for a post published here any more and that host is
+# being switched off (issue_01M0N650ZJHPQYPF54HD22RJEH).
 #
 # **Caught by `reviewer` on PR #195 as a regression that PR caused**, in a file
 # it did not touch: the publish path changed underneath this link, so an

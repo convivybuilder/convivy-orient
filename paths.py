@@ -13,7 +13,7 @@ module is a no-op until an install sets the environment variable. Nothing
 moves on disk here.
 
 CONFIG_ROOT holds the config/credential files read as `<name>.json`:
-tiers.json, jwt.json, api-tokens.json, roles.json, concierge.json.
+tiers.json, jwt.json, api-tokens.json, roles.json, concierge.json, site.json.
 
 STATE_ROOT holds output and log state: the built `site/` bundle (both the
 live-render fallback pages and the static KB bundles) and `access.log`.

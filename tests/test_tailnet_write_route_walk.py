@@ -170,6 +170,10 @@ ROUTE_EXPECTATIONS: dict[tuple[str, str], tuple[int, str]] = {
     ("POST", "/api/signals"): (403, "forbidden"),
     # policy_api.py: authorize("policy.write") precedes the body.
     ("POST", "/api/policy"): (404, "not found"),
+    # policy_api.py: the extra-read-dir grant routes (CQ·211), same
+    # authorize("policy.write") ahead of the body.
+    ("PUT", "/api/policy/read-dirs"): (404, "not found"),
+    ("DELETE", "/api/policy/read-dirs"): (404, "not found"),
     # alerts_policy_api.py: authorize("alerts.write") precedes the body.
     ("POST", "/api/alerts-policy"): (403, "forbidden"),
     # approve_api.py / epic_revise_api.py: authorize("epic.approve"/"epic.
@@ -189,6 +193,12 @@ ROUTE_EXPECTATIONS: dict[tuple[str, str], tuple[int, str]] = {
     ("POST", "/api/issues"): (404, "not found"),
     # ledger_caps_api.py: authorize("ledger.caps_write") precedes the body.
     ("POST", "/api/ledgers/{project:path}/caps"): (404, "not found"),
+    # agent_model_api.py: the global-administrator gate (authorize("agent.
+    # model") AND crew_registry.covers_every_project) precedes the body; a
+    # contractor holds neither half, so this is the same plain 403
+    # "forbidden" alerts_policy_api.py answers, not the 404 the per-item/
+    # per-project routes above use.
+    ("POST", "/api/agents/{agent}/model"): (403, "forbidden"),
 }
 
 # Discovered write routes this walk does not assert a refusal for, each with

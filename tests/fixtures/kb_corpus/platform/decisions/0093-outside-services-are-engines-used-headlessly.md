@@ -42,7 +42,7 @@ A service not listed here takes the same rule when it is adopted.
 
 ## How the July wording maps to today
 
-In July, "our box" meant the team site at team.convivy.com, Orient's control database and the
+In July, "our box" meant the team site, Orient's control database and the
 memory store on the mini. Those homes have since moved: the Library holds the Reference Room,
 the Chart House and the Archives, and Orient and Deck are surfaces onto it
 ([the decision record lives in the Library](0033-the-decision-record-lives-in-the-library-and-the-surface-is-interchangeable.md)).

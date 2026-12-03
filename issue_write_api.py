@@ -32,6 +32,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Request
 
 import library_client
+import site_config
 from api_common import _json, api_guard as _api, read_json_body, resolve_identity, same_origin
 from authz import authorize
 
@@ -109,7 +110,7 @@ async def create_issue(request: Request):
     if not authorize(ident, "issue.create", product):
         return _json(404, {"error": "not found"})
     prose = (fields["body"] or "").rstrip()
-    filed_by = f"— filed by {ident.actor} through team.convivy.com"
+    filed_by = f"— filed by {ident.actor} through {site_config.address_or_name()}"
     try:
         row = library_client.create_item(
             product=product, title=title,

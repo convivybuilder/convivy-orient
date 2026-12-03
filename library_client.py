@@ -2533,6 +2533,47 @@ def list_reference_topics() -> list[ReferenceTopic]:
 # `source_doc: null`, and 10 of its names are audience labels or retired
 # agents with no reference document at all (confirmed live, 2026-11-06), so
 # `roster_build.load_agents` reads the reference documents directly instead.
+#
+# CQ·158 still needs this route for a different question: the Library's
+# `POST /agents/{agent}/model` (Library-Protocol 1.6) accepts an `agent`
+# only when it has a row on THIS roster — a `kind: agent` reference document
+# with no roster row would render a control the write route then refuses.
+# `list_roster` below is that intersection check's read.
+
+
+@dataclass
+class RosterEntry:
+    """One `GET /roster` row: a `roster_agents` row as the Library's
+    `crew_profiles.roster` returns it. Only `name` and `source_doc` are read
+    here; `source_doc` was `null` on every row observed live on 2026-11-06."""
+
+    name: str
+    source_doc: str | None
+
+
+def _roster_entry(raw: dict) -> RosterEntry:
+    return RosterEntry(name=raw["name"], source_doc=raw.get("source_doc"))
+
+
+def list_roster() -> list[RosterEntry]:
+    """Every name on the Library's own roster (`GET /roster`) — the set
+    `POST /agents/{agent}/model` accepts an `agent` against, NOT every
+    `kind: agent` reference document (see the comment above this
+    dataclass): some roster names are audience labels or agents with no
+    reference document, and conversely a reference document's agent need
+    not have a roster row. `agent_model_build.py` intersects this with
+    `roster_build.load_agents()` so a control renders only for a name the
+    Library will actually accept.
+
+    Read on the agent credential, matching `list_profiles` — an ordinary
+    read, not one of the human-reserved writes.
+
+    **Unpaginated, and it takes no parameters.** The Library's handler
+    (library app.py `list_roster`, at 8a60db3) answers `{"agents": [...],
+    "count": n}` in one response and refuses any query parameter with 400
+    (`_reject_unknown_params(request, set())`), so `_page_all`'s
+    `limit`/`offset` would be refused, not ignored."""
+    return [_roster_entry(r) for r in _request("/roster")["agents"]]
 
 
 @dataclass
@@ -3043,6 +3084,334 @@ def write_policy(*, agent: str, crew: str, model: str, target: str, decision: st
     }, human_reserved=True, method="PUT")
 
 
+# --- extra read-dir grants (Library-Protocol 1.5, CQ·211,
+# issue_01M8CHG5M26XAYPH4B1828B537) ------------------------------------------
+#
+# A dispatched worker's run sandbox reads only inside its crew's home; a grant
+# here widens it to one more directory for one (agent, crew) pair. The Library
+# stores the grant so widening a sandbox is a human-attested, recorded change —
+# agentctl reads it to build the sandbox, and this module is the only writer,
+# the same `approved_client` line `write_policy` draws for the deny-list.
+#
+# Served only at Library-Protocol 1.5 or above; every call here asks for it
+# with the `protocol` override, the way `list_ledger_entries` asks for 1.3.
+
+POLICY_READ_DIRS_PROTOCOL = "1.5"
+
+
+@dataclass
+class ExtraReadDir:
+    """One grant on file — `GET /policy/read-dirs`' own row shape, minus the
+    `version` field, which belongs to the page (the Library's whole table,
+    not one row) and is read off the envelope directly by whatever renders
+    the list rather than carried on each row."""
+
+    agent: str
+    crew: str
+    path: str
+    created_by: str | None
+    created_at: dt.datetime | None
+
+
+def _extra_read_dir(raw: dict) -> ExtraReadDir:
+    return ExtraReadDir(agent=raw["agent"], crew=raw["crew"], path=raw["path"],
+                        created_by=raw.get("created_by"), created_at=_iso(raw.get("created_at")))
+
+
+def list_read_dirs(*, agent: str, crew: str) -> list[ExtraReadDir]:
+    """Every grant on file for one (agent, crew) pair — `GET
+    /policy/read-dirs`, narrowed by both filters and walked to completion
+    rather than read as a single page, the same concern `_page_all` exists
+    for: a page rendering "this pair's grants" must not silently drop rows
+    past the Library's own 200-row cap. Not built on `_page_all` itself,
+    because that helper has no way to carry this route's `protocol`
+    override — the same reason `list_ledger_entries` wrote its own loop
+    rather than reusing it.
+
+    Read on the APPROVED-CLIENT credential with no `acting_human`, the shape
+    `signal_acks` already uses for a read. The Library gates this route like
+    a write, matching `GET /policy`: `policy.write` plus `kind ==
+    "approved_client"` (library#399), because the rows name every agent a
+    crew has been granted a filesystem read for. The agent credential is
+    refused 403."""
+    stripped = {}
+    for name, value in (("agent", agent), ("crew", crew)):
+        v = value.strip()
+        if not v:
+            raise ValueError(f"{name} is required")
+        stripped[name] = v
+    rows: list[dict] = []
+    offset = 0
+    while True:
+        page = _request("/policy/read-dirs", {**stripped, "limit": MAX_PAGE, "offset": offset},
+                        human_reserved=True, protocol=POLICY_READ_DIRS_PROTOCOL)
+        page_rows = page["rows"]
+        rows.extend(page_rows)
+        if not page["truncated"]:
+            break
+        offset += len(page_rows)
+    return [_extra_read_dir(r) for r in rows]
+
+
+class ReadDirRefused(Exception):
+    """The Library refused to add or remove a read-dir grant, with its own
+    wording — naming the path rule a malformed value broke. A distinct
+    exception for the same reason `ItemWriteRefused` is one: the page shows
+    the cause where the control is, and a status code alone cannot carry it.
+    """
+
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+def add_read_dir(*, agent: str, crew: str, path: str, acting_human: str) -> dict:
+    """Grant `path` as an extra read directory for one (agent, crew) pair —
+    `PUT /policy/read-dirs` (Library-Protocol 1.5), under the
+    APPROVED-CLIENT credential, carrying `acting_human` exactly the way
+    `write_policy` carries its own attestation for `PUT /policy`. Idempotent
+    on the (agent, crew, path) triple: a repeated grant moves nothing.
+
+    `agent`, `crew` and `acting_human` are checked for non-empty only here,
+    matching `write_policy`'s own reasoning. `path` is not checked at all and
+    travels as given, even when it is missing or not a string: every path
+    rule, "not a string" and "empty" included, is the Library's to enforce
+    and to word, and its 400 reaches the person as `ReadDirRefused`. `policy_api.py` still refuses a relative path
+    before this is ever called, matching its own refusal of an invalid field
+    ahead of every other write route in this file.
+
+    Raises `ReadDirRefused`, carrying the Library's own rule message, on a
+    400 — the one 4xx this route expects routinely, for a path the Library's
+    own normalization rejects. Anything else propagates as the transport or
+    deployment fault it is."""
+    for name, value in (("agent", agent), ("crew", crew), ("acting_human", acting_human)):
+        if not value or not value.strip():
+            raise ValueError(f"{name} is required")
+    try:
+        return _request("/policy/read-dirs", json_body={
+            "agent": agent, "crew": crew, "path": path, "acting_human": acting_human,
+        }, human_reserved=True, method="PUT", protocol=POLICY_READ_DIRS_PROTOCOL)
+    except urllib.error.HTTPError as e:
+        if e.code == 400:
+            raise ReadDirRefused(e.code, _refusal_message(e, "the read-dir grant")) from e
+        raise
+
+
+def remove_read_dir(*, agent: str, crew: str, path: str, acting_human: str) -> dict | None:
+    """Withdraw one (agent, crew, path) grant — `DELETE /policy/read-dirs`
+    (Library-Protocol 1.5), same credential and attestation as
+    `add_read_dir`.
+
+    Returns `None` for a grant that is not on file — the Library's own 404,
+    distinguishable from every other failure, which still raises. Matches
+    `unack_signal`'s own not-found collapse, for the same reason: a caller
+    that already removed a grant gets a plain "no such grant" rather than an
+    exception it has to inspect to tell the two apart.
+
+    Raises `ReadDirRefused` on a 400, the same as `add_read_dir`."""
+    for name, value in (("agent", agent), ("crew", crew), ("acting_human", acting_human)):
+        if not value or not value.strip():
+            raise ValueError(f"{name} is required")
+    try:
+        return _request("/policy/read-dirs", json_body={
+            "agent": agent, "crew": crew, "path": path, "acting_human": acting_human,
+        }, human_reserved=True, method="DELETE", protocol=POLICY_READ_DIRS_PROTOCOL)
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None
+        if e.code == 400:
+            raise ReadDirRefused(e.code, _refusal_message(e, "the read-dir removal")) from e
+        raise
+
+
+# --- an agent-wide model setting (Library-Protocol 1.6, CQ·290, CQ·158) -----
+#
+# library/specs/operator-model-settings-at-checkout §2-3. Sets or clears the
+# model one roster agent runs on everywhere — project scope (a per-project or
+# per-work-item override) is the sibling item CQ·159 and is not built here;
+# every call below sends `project: null`. Both routes carry the same
+# APPROVED-CLIENT credential and protocol override as the read-dir pair
+# above, for the same reason: the Library gates both like a write.
+#
+# **The Library has not deployed 1.6 at the time this client is written.**
+# Everything below is built against the plan's own text, copied into this
+# repo's task body because this sandbox cannot reach the Library to confirm
+# it against a live call — see this PR's own body for what that means for
+# when this code goes live.
+
+MODEL_SETTINGS_PROTOCOL = "1.6"
+
+
+@dataclass
+class ModelSetting:
+    """One agent model setting, in `POST /agents/{agent}/model`'s own
+    `setting`/`cleared` shape and in `GET /model-settings`'s row shape —
+    the same object either way (library/specs/
+    operator-model-settings-at-checkout §2). `scope` is `"everywhere"` for
+    a setting with no `project`, and `"project"` for one narrowed to a
+    single registry slug (CQ·159)."""
+
+    agent: str
+    scope: str
+    project: str | None
+    model: str
+    reason: str | None
+    # `GET /model-settings` serves `acting_human` only to a caller holding
+    # `agent.model` and `null` to every other caller (library-protocol §6.2).
+    acting_human: str | None
+    set_by_client: str
+    set_at: dt.datetime | None
+
+
+def _model_setting(raw: dict) -> ModelSetting:
+    return ModelSetting(
+        agent=raw["agent"], scope=raw["scope"], project=raw.get("project"),
+        model=raw["model"], reason=raw.get("reason"), acting_human=raw.get("acting_human"),
+        set_by_client=raw["set_by_client"], set_at=_iso(raw.get("set_at")))
+
+
+class AgentModelRefused(Exception):
+    """The Library refused to set or clear an agent model, with its own
+    wording: Fable named for the setting, `acting_human` not a global
+    administrator, a malformed field, an agent with no roster row
+    (`list_roster`), or (CQ·159, `project` given) the registry unreadable
+    (503 `registry_unavailable`), the slug resolving to no project (400
+    `unknown_project`), or the project outside the caller's scope (a plain
+    404). Distinct for the reason `ItemModelRefused` and `ReadDirRefused`
+    are: the page shows the cause where the control is, and a status code
+    alone cannot carry it. Unlike those two, the STATUS is carried through
+    unchanged rather than collapsed to one code — the caller
+    (`agent_model_api.py`) answers with the Library's own status, not a
+    fixed one, because a 403 and a 400 here read as different things to the
+    person looking at the control."""
+
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+def _agent_model_post(agent: str, body: dict, *, act: str) -> dict:
+    """`POST /agents/{agent}/model` under the APPROVED-CLIENT credential at
+    protocol 1.6, shared by `set_agent_model` and `clear_agent_model`, for
+    both the everywhere scope and CQ·159's project scope.
+
+    **A 404 is two different things, and only the body tells them apart.**
+    `reason: "no_setting"` is the clear route's own idempotent answer —
+    nothing was on file to clear — collapsed to a plain return here the way
+    `remove_read_dir` collapses its own not-found 404, so a caller that
+    clears an already-clear setting gets a value back rather than an
+    exception to inspect. Every other 404 (an agent with no roster row, or a
+    project outside the caller's product scope) and every other 4xx raise
+    `AgentModelRefused` with the Library's own wording. **A 503 is also a
+    refusal here** (`registry_unavailable`, raised only when `body["project"]`
+    names a slug), not the fault a bare 5xx would otherwise be, because the
+    Library's own project registry being unreadable is a condition the page
+    shows where the control is, the same as a 400 `unknown_project`. The body
+    is read at most once per call, since an `HTTPError`'s stream does not
+    replay."""
+    try:
+        return _request(f"/agents/{urllib.parse.quote(agent, safe='')}/model",
+                        json_body=body, human_reserved=True, protocol=MODEL_SETTINGS_PROTOCOL)
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            try:
+                payload = json.loads(e.read().decode("utf-8"))
+            except ValueError:
+                payload = None
+            if isinstance(payload, dict) and payload.get("reason") == "no_setting":
+                return {"setting": None, "cleared": None}
+            message = (payload["error"].strip()
+                      if isinstance(payload, dict) and isinstance(payload.get("error"), str)
+                      and payload["error"].strip()
+                      else f"the Library refused {act} (HTTP 404)")
+            raise AgentModelRefused(404, message) from e
+        if e.code == 503:
+            raise AgentModelRefused(503, _refusal_message(e, act)) from e
+        if 400 <= e.code < 500:
+            raise AgentModelRefused(e.code, _refusal_message(e, act)) from e
+        raise
+
+
+def set_agent_model(agent: str, *, model: str, acting_human: str,
+                    reason: str | None = None, project: str | None = None) -> ModelSetting:
+    """Set the model `agent` runs on everywhere, or (CQ·159, `project`
+    given) on one registry slug alone — `POST /agents/{agent}/model`
+    (library/specs/operator-model-settings-at-checkout §2, Library-Protocol
+    1.6), under the APPROVED-CLIENT credential. `project` defaults to
+    `None`, sent as `"project": null`, unchanged from before CQ·159.
+
+    `acting_human` must be the email Orient verified through Cloudflare
+    Access, the same rule `set_item_model` states for the same field. The
+    contract (library-protocol §6.2, 1.6) takes the administrator's sign-in
+    email here: the Library lower-cases it to find the person, and stores it
+    trimmed in the case sent.
+
+    Raises `AgentModelRefused` with the Library's own wording on a 4xx or
+    (a `project`-only refusal) 503 — Fable named for the setting, a
+    non-administrator `acting_human`, a malformed field, an agent with no
+    row on `list_roster`, an unresolvable or out-of-scope `project`, or the
+    registry being unreadable. Lets any other 5xx propagate as the fault it
+    is."""
+    body: dict = {"project": project, "model": model, "acting_human": acting_human}
+    if reason:
+        body["reason"] = reason
+    raw = _agent_model_post(agent, body, act="the model change")
+    return _model_setting(raw["setting"])
+
+
+def clear_agent_model(agent: str, *, acting_human: str,
+                      reason: str | None = None, project: str | None = None) -> ModelSetting | None:
+    """Clear the model setting for `agent`, everywhere or (CQ·159, `project`
+    given) for one registry slug alone — the same route as
+    `set_agent_model`, with `model: null`. Returns the setting the Library
+    just cleared, or `None` when there was nothing on file (the Library's
+    own 404 `reason: "no_setting"`, collapsed in `_agent_model_post` the
+    way `remove_read_dir` collapses its own not-found 404).
+
+    Raises `AgentModelRefused` on every other 4xx or 503, matching
+    `set_agent_model`."""
+    body: dict = {"project": project, "model": None, "acting_human": acting_human}
+    if reason:
+        body["reason"] = reason
+    raw = _agent_model_post(agent, body, act="the model clear")
+    cleared = raw.get("cleared")
+    return _model_setting(cleared) if cleared else None
+
+
+def list_model_settings(*, agent: str | None = None,
+                        project: str | None = None) -> list[ModelSetting]:
+    """Every `GET /model-settings` row matching the given filters, walked to
+    completion (library/specs/operator-model-settings-at-checkout §2,
+    Library-Protocol 1.6). `agent`/`project` narrow by exact match;
+    `project="*"` returns agent-wide rows only — the Library's own
+    sentinel, passed through unchanged rather than this client inventing a
+    second token for the same meaning.
+
+    Read under the APPROVED-CLIENT credential with no `acting_human`,
+    matching `list_read_dirs`'s own reasoning for a listing the Library
+    gates like a write. Not built on `_page_all`, for the same reason
+    `list_read_dirs` is not: that helper has no way to carry this route's
+    protocol override."""
+    params: dict = {}
+    if agent:
+        params["agent"] = agent
+    if project is not None:
+        params["project"] = project
+    rows: list[dict] = []
+    offset = 0
+    while True:
+        page = _request("/model-settings", {**params, "limit": MAX_PAGE, "offset": offset},
+                        human_reserved=True, protocol=MODEL_SETTINGS_PROTOCOL)
+        page_rows = page["rows"]
+        rows.extend(page_rows)
+        if not page["truncated"]:
+            break
+        offset += len(page_rows)
+    return [_model_setting(r) for r in rows]
+
+
 # --- the spend ledger (issue_01M38TF7S5RXVKB1JG6P4VT9JW) ---------------------
 #
 # Read on the agent credential, which holds `ledger.read`: both routes answered
@@ -3234,19 +3603,39 @@ class ReviewRecord:
     auth_reason: str | None
     created_at: dt.datetime | None
     updated_at: dt.datetime | None
+    # The project this review's pull request belongs to, or None — carried by
+    # `GET /review-records/{id}` (CQ·212) but not by the list route above, so
+    # it defaults rather than being required: a row the list route serves
+    # still builds through the same dataclass with no `product` key to read.
+    product: str | None = None
+
+
+def _review_record(r: dict) -> ReviewRecord:
+    return ReviewRecord(
+        id=r["id"], repo_identity=r["repo_identity"], pr=r["pr"],
+        reviewed_ref=r["reviewed_ref"], role=r["role"], run_id=r["run_id"],
+        verdict=r["verdict"], findings=r["findings"], prose=r["prose"],
+        auth=r["auth"], auth_reason=r["auth_reason"], product=r.get("product"),
+        created_at=_iso(r["created_at"]), updated_at=_iso(r["updated_at"]))
 
 
 def list_review_records(repo_identity: str, pr: int) -> list[ReviewRecord]:
     """Every review record for one pull request, newest first (the route's
     own order), paged to completion. `repo_identity` is `github:<owner>/<repo>`."""
-    return [ReviewRecord(
-                id=r["id"], repo_identity=r["repo_identity"], pr=r["pr"],
-                reviewed_ref=r["reviewed_ref"], role=r["role"], run_id=r["run_id"],
-                verdict=r["verdict"], findings=r["findings"], prose=r["prose"],
-                auth=r["auth"], auth_reason=r["auth_reason"],
-                created_at=_iso(r["created_at"]), updated_at=_iso(r["updated_at"]))
+    return [_review_record(r)
             for r in _page_all("/review-records", "review_records",
                                {"repo_identity": repo_identity, "pr": str(pr)})]
+
+
+def get_review_record(record_id: str) -> ReviewRecord | None:
+    """One review record by id, or None for no such record — the Library's
+    `GET /review-records/{id}`, read on the same agent credential
+    `list_review_records` uses.
+
+    The id is quoted into the path so a slash or a query string embedded in
+    it cannot redirect the request to a different route."""
+    raw = _not_found(f"/review-records/{urllib.parse.quote(record_id, safe='')}")
+    return None if raw is None else _review_record(raw)
 
 
 # --- per-person project scope (E19·1, issue_01M35K54QHJYYPXWS28YWEHJP3) ------

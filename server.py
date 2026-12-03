@@ -72,6 +72,8 @@ from access_identity import (
     verify_access_jwt,
 )
 import activity_build
+import agent_model_api
+import agent_model_build
 import alerts_build
 import alerts_policy_api
 import archives_build
@@ -108,6 +110,7 @@ import policy_build
 import project_build
 import reference_doc_build
 import release_notes_build
+import review_record_build
 import roster_build
 import scorecard_mirror
 import push_api
@@ -121,6 +124,7 @@ import signal_ack_api
 import signal_capture_api
 import signal_search_api
 import signals_build
+import site_config
 import warrant_build
 import velocity_build
 import tech_debt_build
@@ -385,9 +389,12 @@ def _access_identity(request: Request):
         email = header_email
         if not email:
             access_log(request, 403, "", "-", jwt_status)
+            address = site_config.config()["address"]
+            reach = (f"reach this via {_html_escape(address)}" if address
+                     else "reach this through your install's access gateway")
             return None, None, None, _html(
                 403,
-                b"<h1>403</h1><p>Access required \xe2\x80\x94 reach this via team.convivy.com.</p>",
+                f"<h1>403</h1><p>Access required — {reach}.</p>".encode("utf-8"),
                 request)
 
     tier = tier_for(email)
@@ -967,6 +974,14 @@ app.include_router(issue_write_api.router)
 # — see ledger_caps_api.py.
 app.include_router(ledger_caps_api.router)
 
+# The Agents page's set/clear control (CQ·158, library/specs/
+# operator-model-settings-at-checkout). Same ordering and human-only + CSRF
+# gate as the routes above, plus `agent_model` scoped to a global
+# administrator (every registry project in the viewer's own scope) — the
+# Library's own global-administrator-only write is the wall behind it, see
+# agent_model_api.py.
+app.include_router(agent_model_api.router)
+
 
 # Retired paths that 302 to their new homes (link stability), tier-gated like the
 # pages they point at. Module-level so the table is inspectable by tests — it was
@@ -1002,6 +1017,11 @@ _MOVED = {"/engineering": "/reference",
           "/engineering/alerts": "/alerts"}
 
 _ISSUE_PREFIX = "/engineering/issues/"
+
+# The per-review-record page's prefix (CQ·212). Dynamic like the issue/signal
+# prefixes above, for the same reason: a record id is not one of a fixed set
+# of paths `_full_only_routes` can key on.
+_REVIEW_PREFIX = "/engineering/reviews/"
 
 # The per-signal page's prefix (ARCH-410). Dynamic, so it cannot live in
 # _full_only_routes, which keys on the exact path. A signal id appears in
@@ -1269,6 +1289,32 @@ def handle_get(request: Request):
         return _serve_page(html, request, stale=stale, email=email,
                            esc_label=esc_label, scope=scope)
 
+    # /engineering/agents (CQ·158, library/specs/
+    # operator-model-settings-at-checkout §2-3): every roster agent, the
+    # model it runs on, and — for a global administrator only — the control
+    # to set or clear it in the Library. Handled here rather than through
+    # `_full_only_routes()` because the control's own visibility depends on
+    # the viewer's identity and Library-resolved scope, the same reason
+    # /engineering/policy is handled here instead of there. No static
+    # fallback, for the same reason /engineering/policy has none: a stale
+    # copy of who holds an agent-wide model, or of the control itself, is
+    # not something this page may cache.
+    if path == "/engineering/agents":
+        refusal = _require_scoped_access(request, email, tier, jwt_status, scope, path, esc_label)
+        if refusal is not None:
+            return refusal
+        ident = authz.human_identity(email, scope)
+        can_manage = (authz.authorize(ident, "agent.model", None)
+                     and crew_registry.covers_every_project(scope))
+        try:
+            html = agent_model_build.live_html(can_manage=can_manage, scope=scope)
+        except Exception as exc:
+            _log_render_failure("engineering-agents", exc)
+            access_log(request, 500, email, tier, jwt_status)
+            return _html(500, b"<h1>500</h1><p>agents unavailable</p>", request)
+        access_log(request, 200, email, tier, jwt_status)
+        return _html(200, _substitute_viewer_tokens(html, email, esc_label, scope).encode("utf-8"), request)
+
     # /chart-house — Chart House's base page (issue_01M0JFSVSGZW7A4RD77YNG395B):
     # each project's Course, open work and 30-day cost. Handled here rather than
     # in the zero-argument table because it needs the viewer's scope (E19·2,
@@ -1432,8 +1478,11 @@ def handle_get(request: Request):
         if refusal is not None:
             return refusal
         whole_fleet = crew_registry.covers_every_project(scope)
+        viewer_role = authz.human_identity(email, scope).role
+        can_write_policy = viewer_role in authz.POLICY_WRITER_ROLES
         try:
-            html = policy_build.live_html(dict(request.query_params), scope, whole_fleet)
+            html = policy_build.live_html(dict(request.query_params), scope, whole_fleet,
+                                          can_write_policy=can_write_policy)
         except Exception as exc:
             _log_render_failure("engineering-policy", exc)
             access_log(request, 500, email, tier, jwt_status)
@@ -1442,10 +1491,10 @@ def handle_get(request: Request):
         # __CAN_POLICY_WRITE__ works the same way as __CAN_KB_WRITE__ for the
         # write-form affordance (issue_01M1F1ENN8P6RD4W3SJJ04HR45) — shown to
         # roles holding policy_write (admin only; see authz.py). Cosmetic:
-        # policy_api's own authz gate is the wall.
-        viewer_role = authz.human_identity(email, scope).role
-        html = html.replace("__CAN_POLICY_WRITE__",
-                            "true" if viewer_role in authz.POLICY_WRITER_ROLES else "false")
+        # policy_api's own authz gate is the wall. The read-dir grants are
+        # data rather than an affordance, so live_html leaves them out
+        # entirely unless can_write_policy.
+        html = html.replace("__CAN_POLICY_WRITE__", "true" if can_write_policy else "false")
         return _html(200, _substitute_viewer_tokens(html, email, esc_label, scope).encode("utf-8"), request)
 
     # /model-comparison (CQ·156, issue_01M57NH489EASKMATJ8QFED5EC): finished
@@ -1572,6 +1621,40 @@ def handle_get(request: Request):
         # `__WHOAMI__` replace: this route sits outside `_full_only_routes()`,
         # which is exactly the case that helper was extracted for — a
         # route lifted out of the table shipped the card's tokens unfilled.
+        html = _substitute_viewer_tokens(html, email, esc_label, scope)
+        return _html(200, html.encode("utf-8"), request)
+
+    # One review record, at /engineering/reviews/<id> (CQ·212) — the link a
+    # pull request comment carries under the Bosun's E31, since the Library
+    # that holds the record has no public hostname.
+    #
+    # Full-tier only, scoped to the record's own `product` exactly like the
+    # issue page above. `review_record_build.detail_html` answers None for
+    # "no such record", for a Library 404, and for a record outside `scope`
+    # alike, so this route cannot answer any of the three differently — a
+    # distinguishable response would confirm a guessed id names a real
+    # record even with the page itself withheld. No static fallback exists
+    # for a per-id page, so a render throw (including a non-404 Library
+    # failure, which `library_client.get_review_record` raises rather than
+    # swallows) is a 500 rather than a stale snapshot.
+    if path.startswith(_REVIEW_PREFIX):
+        record_id = path[len(_REVIEW_PREFIX):]
+        refusal = _require_scoped_access(request, email, tier, jwt_status, scope, path, esc_label)
+        if refusal is not None:
+            return refusal
+        if not record_id:
+            access_log(request, 404, email, tier, jwt_status)
+            return _html(404, b"<h1>404</h1>", request)
+        try:
+            html = review_record_build.detail_html(record_id, scope)
+        except Exception as exc:
+            _log_render_failure(f"engineering-reviews/{record_id}", exc)
+            access_log(request, 500, email, tier, jwt_status)
+            return _html(500, b"<h1>500</h1><p>review unavailable</p>", request)
+        if html is None:  # no such record, outside scope, or a Library 404 — identical either way
+            access_log(request, 404, email, tier, jwt_status)
+            return _html(404, b"<h1>404</h1>", request)
+        access_log(request, 200, email, tier, jwt_status)
         html = _substitute_viewer_tokens(html, email, esc_label, scope)
         return _html(200, html.encode("utf-8"), request)
 

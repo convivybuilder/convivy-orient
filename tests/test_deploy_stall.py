@@ -4,8 +4,8 @@
 observation plus the in-process `Tracker` carried from prior polls — tested
 directly across the two trigger shapes (stale `checked_at`, a persisting
 `main_tip`/served-commit difference) and the one ending shape (a fresh check
-with nothing outstanding). `read_state`, `read_served_commit` and `poll_once`
-are impure (file + Library IO) and tested through monkeypatched seams.
+with nothing outstanding). `read_state` and `poll_once` are impure (file +
+Library IO) and tested through monkeypatched seams, same as deploy_watch.py.
 """
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ import json
 from datetime import datetime, timedelta, timezone
 
 import deploy_stall as ds_stall
+import deploy_watch
 import library_client
 
 
@@ -186,7 +187,7 @@ def test_poll_once_posts_a_deploy_stall_signal_when_a_stall_begins(monkeypatch):
     calls = []
     state = _state(_T0, main_tip="def", deployed_commit="x", last_refusal="diverged")
     monkeypatch.setattr(ds_stall, "read_state", lambda: state)
-    monkeypatch.setattr(ds_stall, "read_served_commit", lambda: "abc")
+    monkeypatch.setattr(deploy_watch, "read_served_commit", lambda: "abc")
     monkeypatch.setattr(ds_stall, "evaluate", lambda tracker, now, st, served: True)
     monkeypatch.setattr(library_client, "create_signal",
                         lambda **kw: calls.append(kw) or ("sig_1", False, None))
@@ -211,7 +212,7 @@ def test_poll_once_posts_a_deploy_stall_signal_when_a_stall_begins(monkeypatch):
 def test_poll_once_posts_nothing_when_evaluate_says_no_stall(monkeypatch):
     calls = []
     monkeypatch.setattr(ds_stall, "read_state", lambda: _state(_T0, main_tip="abc"))
-    monkeypatch.setattr(ds_stall, "read_served_commit", lambda: "abc")
+    monkeypatch.setattr(deploy_watch, "read_served_commit", lambda: "abc")
     monkeypatch.setattr(ds_stall, "evaluate", lambda tracker, now, st, served: False)
     monkeypatch.setattr(library_client, "create_signal",
                         lambda **kw: calls.append(kw) or ("sig_1", False, None))
@@ -225,7 +226,7 @@ def test_poll_once_with_no_state_file_posts_nothing(tmp_path, monkeypatch):
     monkeypatch.setattr(ds_stall, "STATE_FILE", tmp_path / "missing" / "state.json")
     monkeypatch.setattr(ds_stall, "_tracker", ds_stall.Tracker())
     calls = []
-    monkeypatch.setattr(ds_stall, "read_served_commit", lambda: "abc")
+    monkeypatch.setattr(deploy_watch, "read_served_commit", lambda: "abc")
     monkeypatch.setattr(library_client, "create_signal",
                         lambda **kw: calls.append(kw) or ("sig_1", False, None))
 

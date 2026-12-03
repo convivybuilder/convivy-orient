@@ -32,24 +32,52 @@ def test_plist_is_well_formed(path):
 
 # --- the repo copy must describe what is actually deployed ---------------------
 #
-# The other half of issue_01M08YADC32YYE5S0K2N033AES: a vault_plane capture
-# job's deployed plist must pin VAULTS_ON_LIBRARY=1, and a repo copy that
-# silently drifted to carry no such key would roll the write cutover back if
-# ever reinstalled. com.convivy.orient-market-digest.plist retired with
-# /market (the operator, 2026-08-26); com.convivy.orient-deploy-watch.plist,
-# the last such job, retired 2026-11-18 (CQ·203). No plist in this repo runs
-# a vault_plane capture job today, so there is nothing left to parametrize
-# this check over.
+# The other half of issue_01M08YADC32YYE5S0K2N033AES: the vault_plane
+# capture jobs' deployed plists all pin VAULTS_ON_LIBRARY=1, and the repo
+# copies had silently drifted to carry no such key — so reinstalling from the
+# repo would have rolled the write cutover back for all of them. This can't
+# check the LIVE ~/Library/LaunchAgents copy (this repo doesn't know the
+# deploy host's layout), but it holds the repo's own files to the one rule
+# that matters: whichever plists run a vault_plane capture job must pin
+# VAULTS_ON_LIBRARY explicitly, not rely on the (correct, but silent) default.
+# com.convivy.orient-market-digest.plist retired with /market (the operator, 2026-08-26)
+# and its plist was removed from the repo along with it — the operator is unloading the
+# live launchd job separately.
+_VAULT_PLANE_JOBS = {
+    "com.convivy.orient-deploy-watch.plist",
+}
+
+
+@pytest.mark.parametrize("name", sorted(_VAULT_PLANE_JOBS))
+def test_vault_plane_capture_job_pins_vaults_on_library(name):
+    path = LAUNCHD_DIR / name
+    with path.open("rb") as f:
+        plist = plistlib.load(f)
+    env = plist["EnvironmentVariables"] if "EnvironmentVariables" in plist else {}
+    # Not env.get("VAULTS_ON_LIBRARY"): that shape is exactly what
+    # test_vault_plane.py's sweep flags as a client resolving a plane variable
+    # for itself, and this is neither a client nor a runtime decision — it's
+    # asserting on one already-written XML file's declared value.
+    pinned = env["VAULTS_ON_LIBRARY"] if "VAULTS_ON_LIBRARY" in env else None
+    assert pinned == "1", (
+        f"{name} must pin VAULTS_ON_LIBRARY=1 to match what's deployed — "
+        f"an unpinned copy would silently roll the write cutover back to "
+        f"Orient's retired store if ever reinstalled from this repo")
 
 
 # --- ADR-0059 deploy-area cutover (bin/install-orient) -----------------------
 #
-# Of the jobs bin/install-orient installs, all three move their
-# Program/WorkingDirectory to the deploy area it stages (`_CUTOVER_JOBS`
-# below). com.convivy.kb-observability.plist left this set when /kb moved
-# onto the Library's own kb-eval-report/kb-telemetry-post jobs (CQ·184);
-# com.convivy.orient-deploy-watch.plist left it, plist and all, when the
-# deploy watcher retired 2026-11-18 (CQ·203).
+# Of the four jobs bin/install-orient installs, three move their
+# Program/WorkingDirectory to the deploy area it stages;
+# com.convivy.orient-deploy-watch is deliberately excluded here — its plist is
+# still versioned (rule 8) but its CONTENT stays pointed at the development
+# checkout, because ADR-0059 leaves the deploy-watch mechanism's future to the
+# Bosun crew (see this PR's body). Asserting it here would either force that
+# decision early or force this test to special-case it, and the second is what
+# `_CUTOVER_JOBS` below already does by omission.
+#
+# com.convivy.kb-observability.plist left this set when /kb moved onto the
+# Library's own kb-eval-report/kb-telemetry-post jobs (CQ·184).
 DEPLOY_DIR = "__HOME__/.local/deploy/convivy-orient"
 PRIMARY_CHECKOUT = "__HOME__/Convivy/convivy-orient"
 
@@ -122,3 +150,14 @@ def test_cutover_job_pins_config_and_state_root_to_the_primary_checkout(name):
         f"{name} does not pin ORIENT_CONFIG_ROOT to the primary checkout")
     assert env.get("ORIENT_STATE_ROOT") == PRIMARY_CHECKOUT, (
         f"{name} does not pin ORIENT_STATE_ROOT to the primary checkout")
+
+
+def test_deploy_watch_plist_is_deliberately_left_pointed_at_the_checkout():
+    """The one job ADR-0059 leaves unsettled (Bosun crew's call) — this pins
+    down that it is unchanged, so a future edit that silently moves it either
+    updates this test on purpose or is caught here first."""
+    path = LAUNCHD_DIR / "com.convivy.orient-deploy-watch.plist"
+    with path.open("rb") as f:
+        plist = plistlib.load(f)
+    assert plist.get("WorkingDirectory") == PRIMARY_CHECKOUT
+    assert PRIMARY_CHECKOUT in " ".join(plist.get("ProgramArguments", []))

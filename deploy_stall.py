@@ -5,10 +5,9 @@ issue_01M71XY9RXSYKP0F7V09MSADFK) — step 7 of the account-move design
 merge").
 
 After the move, a root-run job writes STATE_FILE each cycle, replacing
-`com.convivy.orient-deploy-watch`, the LaunchAgent that ran deploy_watch.py
-under the `agents` account until it retired 2026-11-18 (CQ·203). A step that
-has died posts nothing, so Orient has to notice from outside it rather than
-being told — this module polls the file from a background task in
+`com.convivy.orient-deploy-watch` (deploy_watch.py). A step that has died
+posts nothing, so Orient has to notice from outside it rather than being
+told — this module polls the file from a background task in
 `server._lifespan`, beside `_warm_merge_queue_cache` and gated the same way.
 
 The four field names below (`checked_at`, `main_tip`, `deployed_commit`,
@@ -31,16 +30,12 @@ import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import deploy_watch
 import design_system as ds
 import library_client
 import orient_time
 
 STATE_FILE = Path("/opt/builder/run/orient-deploy/state.json")
-
-# serve.sh writes this just before server.py execs (see serve.sh) — the
-# commit the running process is actually serving, independent of whether
-# this module's own check triggered the restart.
-SERVED_MARKER = Path.home() / ".orient-control" / "orient-serving-commit"
 
 # Both triggers in `evaluate()` below use this same window: a stale
 # `checked_at`, or `main_tip` differing from the served commit, each for
@@ -74,7 +69,7 @@ def _parse_iso(value: str) -> datetime:
 def read_state() -> DeployState | None:
     """The root step's own state file, or None when it doesn't exist yet
     (every install today) — never mistaken for data, same contract as
-    `read_served_commit` below."""
+    `deploy_watch.read_served_commit`."""
     try:
         raw = json.loads(STATE_FILE.read_text())
     except OSError:
@@ -85,15 +80,6 @@ def read_state() -> DeployState | None:
         deployed_commit=raw["deployed_commit"],
         last_refusal=raw.get("last_refusal"),
     )
-
-
-def read_served_commit() -> str | None:
-    """Missing reads as None, never mistaken for data — same contract as
-    `read_state`."""
-    try:
-        return SERVED_MARKER.read_text().strip()
-    except OSError:
-        return None
 
 
 @dataclasses.dataclass
@@ -167,7 +153,7 @@ def poll_once() -> None:
     caller runs this through `asyncio.to_thread`, same as the merge-queue
     warmer."""
     state = read_state()
-    served = read_served_commit()
+    served = deploy_watch.read_served_commit()
     if evaluate(_tracker, datetime.now(timezone.utc), state, served):
         _post_signal(state, served)
 

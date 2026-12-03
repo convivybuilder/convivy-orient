@@ -56,6 +56,7 @@ import crew_registry
 import design_system as ds
 import library_client
 import orient_time
+import site_config
 from markdown_render import md_to_html
 from models import utcnow
 from url_safety import safe_http_url
@@ -279,7 +280,7 @@ def prs_live_html(scope: frozenset[str], whole_fleet: bool) -> str:
     block = (cards + unlinked_html) or '<div class="allclear">No PRs captured yet.</div>'
     body = f'''<div class="ops">
   <header class="ops-head">
-    <div class="eyebrow-line"><span class="dot"></span>team.convivy.com / archives / prs</div>
+    <div class="eyebrow-line"><span class="dot"></span>{escape(site_config.address_or_name())} / archives / prs</div>
     <h1>PRs</h1>
     <p class="lede">Every captured pull request, grouped by PR and product — its
     description (once merged) and every comment underneath it.</p>
@@ -366,7 +367,7 @@ def changelogs_live_html(scope: frozenset[str], whole_fleet: bool) -> str:
     block = cards or '<div class="allclear">Nothing captured yet.</div>'
     body = f'''<div class="chglog">
   <header class="chglog-head">
-    <div class="eyebrow-line"><span class="dot"></span>team.convivy.com / archives / changelogs</div>
+    <div class="eyebrow-line"><span class="dot"></span>{escape(site_config.address_or_name())} / archives / changelogs</div>
     <h1>Changelogs</h1>
     <p class="lede">Every merge captured as a memory, every source, newest first —
     the raw material behind the in-box changelog, not the curated announcement.</p>

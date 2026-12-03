@@ -32,6 +32,7 @@ from html import escape
 import build
 import design_system as ds
 import library_client
+import site_config
 from paths import STATE_ROOT
 
 SITE = STATE_ROOT / "site"
@@ -282,7 +283,7 @@ def briefings_live_html(scope: frozenset[str] = frozenset(), whole_fleet: bool =
         f'<script>{dompurify_src}</script>\n'
         f'<div class="mem-wrap">\n'
         f'  <header class="mem-head">\n'
-        f'    <div class="eyebrow-line"><span class="dot"></span>team.convivy.com / archives / briefings</div>\n'
+        f'    <div class="eyebrow-line"><span class="dot"></span>{escape(site_config.address_or_name())} / archives / briefings</div>\n'
         f'    <h1>AI briefings &amp; other memories</h1>\n'
         f'    <p class="lede">Outside-world reading the company draws on — the daily AI engineering and '
         f'transformation briefings — plus the meeting notes, proposals, observations and feature requests '

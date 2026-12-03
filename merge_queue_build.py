@@ -34,6 +34,7 @@ import crew_registry
 import design_system as ds
 import library_client
 import orient_time
+import site_config
 from url_safety import safe_http_url
 from paths import STATE_ROOT
 
@@ -68,7 +69,7 @@ def cached_open_prs() -> list[dict] | None:
     the most-requested page on the site, and `_fetch_open_prs` makes a Library
     request on a cold cache — so calling it from Home on a cold cache would
     block the landing page, which is the exact regression class behind the
-    unresolved team.convivy.com slowness this cache was added to avoid.
+    unresolved team-site slowness this cache was added to avoid.
 
     So the strip reads the cache opportunistically: warm, it shows a real count;
     cold, it shows no number and links through to the page, which does the fetch.
@@ -364,7 +365,7 @@ def _page(rows: list[dict]) -> str:
             f'{len(rows)} open in all.' if rows else "No open pull requests.")
     body = f'''<div class="mq">
   <header class="mq-head">
-    <div class="eyebrow-line"><span class="dot"></span>team.convivy.com / engineering / merge queue</div>
+    <div class="eyebrow-line"><span class="dot"></span>{escape(site_config.address_or_name())} / engineering / merge queue</div>
     <h1>Merge queue</h1>
     <p class="lede">{lede} Most-recent activity first; the ✓ badge + Ready filter mark the CI-green, conflict-free ones.</p>
     <div class="chips" id="chips">{_chips(repos, len(rows), ready)}</div>
@@ -391,7 +392,7 @@ def _unavailable_html() -> str:
     collapse this function exists to stop carrying forward."""
     body = f'''<div class="mq">
   <header class="mq-head">
-    <div class="eyebrow-line"><span class="dot"></span>team.convivy.com / engineering / merge queue</div>
+    <div class="eyebrow-line"><span class="dot"></span>{escape(site_config.address_or_name())} / engineering / merge queue</div>
     <h1>Merge queue</h1>
   </header>
   <div class="wrap">

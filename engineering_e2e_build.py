@@ -49,6 +49,7 @@ from html import escape
 import design_system as ds
 import library_client
 from models import utcnow
+import site_config
 from url_safety import safe_http_url
 from paths import STATE_ROOT
 
@@ -207,7 +208,7 @@ def _page(tiles_html: str, history_html: str, empty: bool, stalled_banner_html: 
     ) if history_html else ""
     body = f'''<div class="ops">
   <header class="ops-head">
-    <div class="eyebrow-line"><span class="dot"></span>team.convivy.com / engineering / e2e</div>
+    <div class="eyebrow-line"><span class="dot"></span>{escape(site_config.address_or_name())} / engineering / e2e</div>
     <h1>CI &amp; test results</h1>
     <p class="lede">The latest run per product and suite, live from the signal store. Green passed, red failed — the surface that replaced the Slack e2e post.</p>
   </header>

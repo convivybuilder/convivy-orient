@@ -61,6 +61,7 @@ PLIST_NAMES = [
     "com.convivy.orient.plist",
     "com.convivy.orient-dashboard.plist",
     "com.convivy.code-health.plist",
+    "com.convivy.orient-deploy-watch.plist",
 ]
 
 

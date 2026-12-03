@@ -56,6 +56,15 @@ here rather than assumed inherited from the far side of an HTTP call.
 **No second copy of the deny-list.** Every write goes straight to the
 Library via `library_client.write_policy`; nothing here is stored, cached, or
 read back locally.
+
+`PUT`/`DELETE /policy/read-dirs` below (CQ·211, issue_01M8CHG5M26XAYPH4B1828B537)
+grant and revoke an extra sandbox read directory for one (agent, crew) pair,
+through the Library's own Library-Protocol 1.5 routes. Same gate as
+`POST /policy`, exactly: unconditional human-only, CSRF, `policy_write`
+checked before the body and again against the crew the body resolved to. No
+second copy here either — `library_client.add_read_dir`/`remove_read_dir` are
+the only writers, and the list a viewer sees is read live from the Library by
+`policy_build.py`, never cached in this module.
 """
 from __future__ import annotations
 
@@ -227,6 +236,125 @@ async def write_policy(request: Request):
         "model": result.get("model"), "target": result.get("target"),
         "decision": result.get("decision"), "acting_human": result.get("acting_human"),
         "version": result.get("version"),
+    })
+
+
+def _read_dir_path(payload: dict) -> tuple[str | None, JSONResponse | None]:
+    """`payload["path"]`, refusing only a RELATIVE path here — every other
+    rule a path must satisfy (a string, non-empty, under 1024 characters, no
+    control character, already normalized, not `/`, at least three
+    components) is the Library's own to enforce and to word; duplicating
+    that list here would be a second copy to keep in sync with
+    Library-Protocol §6.6 for no caller this route has. A value that is not
+    a string is passed through unchecked rather than rejected here, so the
+    Library's own "not a string" wording is what the person sees instead of
+    a locally-invented one."""
+    value = payload.get("path")
+    if isinstance(value, str) and value and not value.startswith("/"):
+        return None, _json(400, {"error": "path must be an absolute path"})
+    return value, None
+
+
+@router.put("/policy/read-dirs")
+@_api
+async def add_policy_read_dir(request: Request):
+    """Grant one extra read directory for one (agent, crew) pair —
+    `PUT /policy/read-dirs` (Library-Protocol 1.5). Exactly `POST /policy`'s
+    own gate: unconditional human-only, CSRF, this route's OWN `policy_write`
+    capability checked before the body, then re-checked against the crew the
+    body actually resolved to."""
+    ident = resolve_identity(request)
+    if ident is None:
+        return _json(401, {"error": "unauthorized"})
+    if ident.kind != "human":
+        return _json(403, {"error": "only a human may change the tool policy"})
+    if not same_origin(request):
+        return _json(403, {"error": "csrf: origin check failed"})
+    if not authorize(ident, "policy.write", None):
+        return _json(404, {"error": "not found"})
+
+    payload, err = await read_json_body(request, MAX_BODY)
+    if err:
+        return err
+    if "acting_human" in payload:
+        return _json(400, {"error": "acting_human is not a caller-supplied field; "
+                                    "it is the verified identity of the submitting human"})
+
+    agent, err = _clean_field(payload, "agent")
+    if err:
+        return err
+    crew, err = _clean_field(payload, "crew")
+    if err:
+        return err
+    path, err = _read_dir_path(payload)
+    if err:
+        return err
+
+    if not _crew_in_scope(ident, crew):
+        return _json(404, {"error": "not found"})
+
+    try:
+        result = library_client.add_read_dir(
+            agent=agent, crew=crew, path=path, acting_human=ident.actor)
+    except library_client.ReadDirRefused as e:
+        return _json(400, {"error": e.message})
+    except Exception as e:
+        return _write_error(e)
+    return _json(200, {
+        "agent": result.get("agent"), "crew": result.get("crew"), "path": result.get("path"),
+        "created_by": result.get("created_by"), "created_at": result.get("created_at"),
+        "acting_human": result.get("acting_human"), "version": result.get("version"),
+    })
+
+
+@router.delete("/policy/read-dirs")
+@_api
+async def remove_policy_read_dir(request: Request):
+    """Withdraw one extra read directory from one (agent, crew) pair —
+    `DELETE /policy/read-dirs` (Library-Protocol 1.5). Same gate as
+    `add_policy_read_dir`, including the crew re-check."""
+    ident = resolve_identity(request)
+    if ident is None:
+        return _json(401, {"error": "unauthorized"})
+    if ident.kind != "human":
+        return _json(403, {"error": "only a human may change the tool policy"})
+    if not same_origin(request):
+        return _json(403, {"error": "csrf: origin check failed"})
+    if not authorize(ident, "policy.write", None):
+        return _json(404, {"error": "not found"})
+
+    payload, err = await read_json_body(request, MAX_BODY)
+    if err:
+        return err
+    if "acting_human" in payload:
+        return _json(400, {"error": "acting_human is not a caller-supplied field; "
+                                    "it is the verified identity of the submitting human"})
+
+    agent, err = _clean_field(payload, "agent")
+    if err:
+        return err
+    crew, err = _clean_field(payload, "crew")
+    if err:
+        return err
+    path, err = _read_dir_path(payload)
+    if err:
+        return err
+
+    if not _crew_in_scope(ident, crew):
+        return _json(404, {"error": "not found"})
+
+    try:
+        result = library_client.remove_read_dir(
+            agent=agent, crew=crew, path=path, acting_human=ident.actor)
+    except library_client.ReadDirRefused as e:
+        return _json(400, {"error": e.message})
+    except Exception as e:
+        return _write_error(e)
+    if result is None:
+        return _json(404, {"error": "no such grant"})
+    return _json(200, {
+        "agent": result.get("agent"), "crew": result.get("crew"), "path": result.get("path"),
+        "acting_human": result.get("acting_human"), "version": result.get("version"),
     })
 
 

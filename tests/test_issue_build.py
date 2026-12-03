@@ -2944,6 +2944,37 @@ def test_the_client_reads_the_route_by_repo_identity_and_pr(monkeypatch):
     assert rec.created_at == dt.datetime(2026, 9, 30, 15, 0)
 
 
+def _record(**kw):
+    base = dict(id="rev_x", repo_identity=_ORIENT, pr=350, reviewed_ref="b" * 40,
+                role="reviewer", run_id="run-1", verdict="APPROVE", findings=[],
+                prose="Looks **right**.", auth="run-verified", auth_reason=None,
+                created_at=None, updated_at=None)
+    base.update(kw)
+    return library_client.ReviewRecord(**base)
+
+
+def test_review_record_html_is_the_markup_the_reviews_section_repeats():
+    """`issue_build.review_record_html` is the one place this card's markup
+    lives — `review_record_build`'s single-record page calls it directly
+    (CQ·212), so a drift between the two would show up here first."""
+    html = issue_build.review_record_html(_record())
+    assert 'class="rv"' in html and "reviewer" in html and "APPROVE" in html
+    assert "<strong>right</strong>" in html         # prose renders as markdown
+    assert "stale" not in html and "does not count" not in html
+
+
+def test_review_record_html_shows_an_unverified_mark_without_extra_marks():
+    html = issue_build.review_record_html(
+        _record(auth="unverified", auth_reason="backfilled comment"))
+    assert "unverified (backfilled comment): does not count toward a merge" in html
+
+
+def test_review_record_html_appends_extra_marks():
+    html = issue_build.review_record_html(
+        _record(), extra_marks=['<span class="rv-mark rv-stale">stale: old</span>'])
+    assert "rv-stale" in html and "stale: old" in html
+
+
 # --- per-viewer project scope (E19·2, issue_01M35K5AB4PRTJ71DMQW7Q4D3B) ------
 #
 # `scope` is the viewer's Library-resolved project scope (`library_client.

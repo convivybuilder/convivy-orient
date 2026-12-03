@@ -32,7 +32,7 @@ TWO PROPERTIES THIS MODULE EXISTS TO HOLD
 **1. It must never slow Home down.** Home is the most-requested page on the
 site. The merge queue reads the Library's GitHub capture (CQ·180) live, which
 would put a network call on the landing page — the exact regression class
-behind the unresolved team.convivy.com slowness. So the merge tile reads
+behind the unresolved team-site slowness. So the merge tile reads
 `merge_queue_build.cached_open_prs()`, which returns the TTL cache if warm and
 None if cold, and NEVER fetches. A cold tile shows no number and links
 through; the page it links to does the fetch.

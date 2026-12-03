@@ -525,6 +525,159 @@ def _patch_sources(monkeypatch, *, roster=None, items=None, leases=None, policy=
     monkeypatch.setattr(cr.library_client, "list_finished_runs", _fake_finished_runs)
 
 
+# --- the black-box group (CQ·213, the operator's 2026-11-27 ruling) --------
+
+
+def test_live_html_counts_a_private_units_runs_in_the_group_with_no_row_of_its_own(
+        tmp_path, monkeypatch):
+    """ADR-0043: a private unit never gets a roster row at all, so its only
+    appearance anywhere on this page is the group total — its runs must
+    still count there even though nothing else here names it."""
+    path = tmp_path / "projects.json"
+    path.write_text(json.dumps({
+        "kappa": {"display": "Kappa", "private": True},
+        "alpha": {"display": "Alpha"},
+    }))
+    monkeypatch.setenv("PROJECTS_JSON", str(path))
+    roster = {"projects": [{"slug": "alpha", "label": "Alpha", "repo": "/y", "lanes": []}],
+             "autonomous": []}
+    _patch_sources(monkeypatch, roster=roster, cost={
+        "kappa": {"cost_usd": 7.25, "runs": 2},
+        "alpha": {"cost_usd": 5.0, "runs": 1},
+    })
+    html = cr.live_html(frozenset(), True)
+    assert "Black-box crews" in html
+    assert "$7.25" in html
+    assert "Kappa" not in html
+    assert "$5.00" in html  # alpha's own row is untouched
+
+
+def test_live_html_hides_a_reporting_black_box_crews_own_cost_cell(tmp_path, monkeypatch):
+    """A unit that cannot be marked `private` (it would strip connectors it
+    needs) still keeps its roster row and its name — only its cost cell is
+    pulled into the group instead of showing its own figure."""
+    path = tmp_path / "projects.json"
+    path.write_text(json.dumps({
+        "ask": {"display": "Ask", "reporting": "black-box"},
+        "alpha": {"display": "Alpha"},
+    }))
+    monkeypatch.setenv("PROJECTS_JSON", str(path))
+    roster = {"projects": [
+        {"slug": "ask", "label": "Ask", "repo": "/x", "lanes": []},
+        {"slug": "alpha", "label": "Alpha", "repo": "/y", "lanes": []},
+    ], "autonomous": []}
+    _patch_sources(monkeypatch, roster=roster, cost={
+        "ask": {"cost_usd": 4.5, "runs": 3},
+        "alpha": {"cost_usd": 5.0, "runs": 1},
+    })
+    html = cr.live_html(frozenset(), True)
+    assert "Black-box crews" in html
+    assert html.count("$4.50") == 1  # only in the group total, not Ask's own row
+    assert "$5.00" in html
+    assert "Ask" in html  # not private, so the crew's name still shows
+
+
+def _black_box_registry(tmp_path, monkeypatch):
+    path = tmp_path / "projects.json"
+    path.write_text(json.dumps({
+        "ask": {"display": "Ask", "reporting": "black-box"},
+        "alpha": {"display": "Alpha"},
+    }))
+    monkeypatch.setenv("PROJECTS_JSON", str(path))
+    return {"projects": [
+        {"slug": "ask", "label": "Ask", "repo": "/x", "lanes": []},
+        {"slug": "alpha", "label": "Alpha", "repo": "/y", "lanes": []},
+    ], "autonomous": []}
+
+
+def test_live_html_hides_a_black_box_crews_per_run_cost_in_its_runs_panel(
+        tmp_path, monkeypatch):
+    """CQ·214: the runs panel sits on the same page as the group total, so a
+    per-run figure there would let a reader add a black-box crew's spend
+    back out of it. An ordinary crew's panel keeps its per-run cost."""
+    roster = _black_box_registry(tmp_path, monkeypatch)
+    now = _now_naive()
+    _patch_sources(monkeypatch, roster=roster, finished_runs=[
+        _finished_run("run-ask", repo="ask", cost_usd=4.5,
+                      started_at=now, ended_at=now, produced_at=now),
+        _finished_run("run-alpha", repo="alpha", cost_usd=5.0,
+                      started_at=now, ended_at=now, produced_at=now),
+    ])
+    html = cr.live_html(frozenset(), True)
+    assert "$4.50" not in html
+    assert "$5.00" in html
+    # The run row's own cost cell, distinct from the crew row's cell.
+    assert 'cr-run-cost">in the black-box total' in html
+
+
+def test_runs_html_hides_a_black_box_crews_per_run_cost(tmp_path, monkeypatch):
+    """/crews/runs is the panel's "view all" page; it renders the same rows,
+    so it hides the same figure. An ordinary crew's page still shows it."""
+    roster = _black_box_registry(tmp_path, monkeypatch)
+    now = _now_naive()
+    _patch_sources(monkeypatch, roster=roster, finished_runs=[
+        _finished_run("run-ask", repo="ask", cost_usd=4.5,
+                      started_at=now, ended_at=now, produced_at=now),
+        _finished_run("run-alpha", repo="alpha", cost_usd=5.0,
+                      started_at=now, ended_at=now, produced_at=now),
+    ])
+    ask = cr.runs_html({"product": "ask"}, frozenset(), True)
+    assert "$4.50" not in ask
+    assert 'cr-run-cost">in the black-box total' in ask
+    alpha = cr.runs_html({"product": "alpha"}, frozenset(), True)
+    assert "$5.00" in alpha
+    assert "in the black-box total" not in alpha
+
+
+def test_live_html_hides_the_black_box_total_from_a_scoped_viewer(tmp_path, monkeypatch):
+    path = tmp_path / "projects.json"
+    path.write_text(json.dumps({
+        "kappa": {"display": "Kappa", "private": True},
+        "alpha": {"display": "Alpha", "repos": ["alpha"]},
+    }))
+    monkeypatch.setenv("PROJECTS_JSON", str(path))
+    roster = {"projects": [{"slug": "alpha", "label": "Alpha", "repo": "/y", "lanes": []}],
+             "autonomous": []}
+    _patch_sources(monkeypatch, roster=roster, cost={
+        "kappa": {"cost_usd": 7.25, "runs": 2},
+        "alpha": {"cost_usd": 5.0, "runs": 1},
+    })
+    html = cr.live_html(frozenset({"alpha"}), False)
+    assert "Black-box crews" not in html
+    assert "$7.25" not in html
+    assert "Kappa" not in html
+    assert "$5.00" in html
+
+
+def test_live_html_reporting_excluded_unknown_or_absent_change_nothing(tmp_path, monkeypatch):
+    path = tmp_path / "projects.json"
+    path.write_text(json.dumps({
+        "velocity-only": {"display": "Velocity Only", "reporting": "excluded"},
+        "typo": {"display": "Typo", "reporting": "blackbox"},
+        "plain": {"display": "Plain"},
+    }))
+    monkeypatch.setenv("PROJECTS_JSON", str(path))
+    roster = {"projects": [
+        {"slug": "velocity-only", "label": "Velocity Only", "repo": "/a", "lanes": []},
+    ], "autonomous": []}
+    _patch_sources(monkeypatch, roster=roster,
+                   cost={"velocity-only": {"cost_usd": 3.0, "runs": 1}})
+    html = cr.live_html(frozenset(), True)
+    assert "$3.00" in html
+    assert "Black-box crews" not in html
+
+
+def test_live_html_black_box_degrades_to_todays_behaviour_on_an_unreadable_registry(
+        tmp_path, monkeypatch):
+    monkeypatch.setenv("PROJECTS_JSON", str(tmp_path / "absent.json"))
+    roster = {"projects": [{"slug": "alpha", "label": "Alpha", "repo": "/y", "lanes": []}],
+             "autonomous": []}
+    _patch_sources(monkeypatch, roster=roster, cost={"alpha": {"cost_usd": 5.0, "runs": 1}})
+    html = cr.live_html(frozenset(), True)
+    assert "$5.00" in html
+    assert "Black-box crews" not in html
+
+
 def test_live_html_renders_a_row_per_roster_crew(monkeypatch):
     roster = {"projects": [
         {"slug": "alpha", "label": "Alpha", "repo": "/x", "lanes": []},
@@ -1864,3 +2017,15 @@ def test_roster_counts_keeps_a_crews_home_and_drops_its_other_repos(tmp_path, mo
                      {"slug": "www", "label": "Www", "lanes": lane}],
         "autonomous": []})
     assert list(cr._roster_counts(frozenset(), True)) == ["convivy-orient"]
+
+
+def test_a_black_box_crews_own_cost_cell_names_the_group(monkeypatch):
+    """A black-box crew that still has a row of its own (`reporting:
+    "black-box"` on a crew that is not `private`) has its runs summed into
+    the group total, so its cell says so rather than reading "—" as if it
+    never ran (CQ·213)."""
+    monkeypatch.setattr(cr.project_build, "known_projects", lambda: set())
+    row = cr._row("synthetic-ask", "Synthetic Ask", 1, None, None, None, black_box=True)
+    assert "in the black-box total" in row
+    plain = cr._row("synthetic-other", "Synthetic Other", 1, None, None, None)
+    assert "in the black-box total" not in plain

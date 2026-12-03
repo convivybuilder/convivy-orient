@@ -115,7 +115,7 @@ def _discovered_static_paths() -> set[str]:
 # `test_every_handle_get_prefix_is_named` below, rather than trusted by
 # inspection alone.
 _DYNAMIC_PREFIXES = (
-    srv._ISSUE_PREFIX, srv._SIGNAL_PREFIX, srv._OLD_SIGNAL_PREFIX,
+    srv._ISSUE_PREFIX, srv._REVIEW_PREFIX, srv._SIGNAL_PREFIX, srv._OLD_SIGNAL_PREFIX,
     srv._REFERENCE_DOC_PREFIX, srv._PROJECT_PREFIX, srv._EDITOR_JS_PREFIX,
 )
 
@@ -124,7 +124,8 @@ def test_every_handle_get_prefix_is_named():
     source = inspect.getsource(srv.handle_get)
     prefix_vars = re.findall(r'path\.startswith\((_[A-Z_]+)\)', source)
     named = {
-        "_ISSUE_PREFIX": srv._ISSUE_PREFIX, "_SIGNAL_PREFIX": srv._SIGNAL_PREFIX,
+        "_ISSUE_PREFIX": srv._ISSUE_PREFIX, "_REVIEW_PREFIX": srv._REVIEW_PREFIX,
+        "_SIGNAL_PREFIX": srv._SIGNAL_PREFIX,
         "_OLD_SIGNAL_PREFIX": srv._OLD_SIGNAL_PREFIX,
         "_REFERENCE_DOC_PREFIX": srv._REFERENCE_DOC_PREFIX,
         "_PROJECT_PREFIX": srv._PROJECT_PREFIX, "_EDITOR_JS_PREFIX": srv._EDITOR_JS_PREFIX,
@@ -194,6 +195,15 @@ _EXCLUDED = {
     # live_html's own docstring for why that was considered and left out.
     "/engineering/policy": "a lookup, not a directory; its one cross-project list is "
                            "covered by tests/test_policy_build.py's own scope test",
+    # CQ·158: lists roster agents, not projects — an agent is a fleet-wide
+    # role, not one project's data (same reasoning roster_build's own
+    # `autonomous` section rests on), so there is no project dimension for
+    # this walk to seed two projects into. The admin-only control gate is
+    # covered by its own dedicated tests in tests/test_agent_model_api.py
+    # and tests/test_agent_model_build.py.
+    "/engineering/agents": "lists roster agents, not projects; no project dimension to "
+                           "scope, covered by tests/test_agent_model_build.py and "
+                           "tests/test_agent_model_api.py's own tests",
     "/reference/arch-log": "renders only for a whole-fleet scope and answers anyone else "
                            "with the contractor's 404; covered by tests/test_server.py::"
                            "test_arch_log_renders_only_for_a_whole_fleet_scope",

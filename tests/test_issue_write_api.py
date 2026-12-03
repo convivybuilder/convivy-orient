@@ -19,6 +19,7 @@ import api_common
 import authz
 import library_client
 import server as srv
+import site_config
 
 _ID = "issue_01TESTITEM"
 
@@ -227,7 +228,7 @@ def test_a_member_files_an_issue_and_is_named_in_its_body(client, lib):
     assert r.json() == {"id": "issue_NEW", "idempotent": False}
     assert lib["create"] == {
         "product": "convivy-orient", "title": "A thing is broken",
-        "body": "Details.\n\n— filed by mem@example.com through team.convivy.com",
+        "body": "Details.\n\n— filed by mem@example.com through Orient",
         "severity": "medium"}
 
 
@@ -235,8 +236,18 @@ def test_a_filing_with_no_body_still_names_the_person(client, lib):
     r = _file(client, _human("mem@example.com"),
               {"product": "convivy-orient", "title": "T", "severity": ""})
     assert r.status_code == 200, r.text
-    assert lib["create"]["body"] == "— filed by mem@example.com through team.convivy.com"
+    assert lib["create"]["body"] == "— filed by mem@example.com through Orient"
     assert lib["create"]["severity"] is None
+
+
+def test_a_filing_names_the_configured_address_when_set(client, lib, tmp_path, monkeypatch):
+    cfgfile = tmp_path / "site.json"
+    cfgfile.write_text(json.dumps({"name": "Acme", "address": "team.example.com"}))
+    monkeypatch.setattr(site_config, "CONFIG", cfgfile)
+    r = _file(client, _human("mem@example.com"),
+              {"product": "convivy-orient", "title": "T", "severity": ""})
+    assert r.status_code == 200, r.text
+    assert lib["create"]["body"] == "— filed by mem@example.com through team.example.com"
 
 
 def test_the_named_person_is_the_verified_email_not_a_body_value(client, lib):

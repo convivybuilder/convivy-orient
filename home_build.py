@@ -23,6 +23,7 @@ import dashboard_build
 import design_system as ds
 import library_client
 import orient_time
+import site_config
 import waiting_build
 import waypoints
 from paths import STATE_ROOT
@@ -465,7 +466,7 @@ def _full_body(viewer: str | None = None, scope: frozenset[str] = frozenset(),
 </section>
 
 <div class="home-foot">
-  <span>Convivy substrate · team.convivy.com</span>
+  <span>{escape(site_config.footer_substrate())}</span>
   <span class="mono">{kb_docs} · team site</span>
 </div>"""
 
@@ -622,7 +623,7 @@ def _contractor_body() -> str:
 </section>
 
 <div class="home-foot">
-  <span>Convivy · team.convivy.com</span>
+  <span>{escape(site_config.footer_name())}</span>
   <span class="mono">Reading Room</span>
 </div>"""
 
